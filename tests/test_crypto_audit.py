@@ -1,0 +1,906 @@
+import datetime as dt
+import http.client
+import http.server
+import io
+import ipaddress
+import json
+import os
+import plistlib
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from types import SimpleNamespace
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
+from cryptography.x509.oid import NameOID
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import crypto_audit as ca  # noqa: E402
+
+NOW = dt.datetime.now(dt.timezone.utc)
+# Live tests connect to the IPv4 literal: on Windows "localhost" resolves to ::1
+# first and each connect then waits ~2s before falling back to 127.0.0.1, which
+# made cipher enumeration (~150 handshakes) take minutes per test.
+HOST = "127.0.0.1"
+OPENSSL = shutil.which("openssl")
+
+
+def statuses(res):
+    return {f.check: f.status for f in res.findings}
+
+
+def make_cert(key, days_before, days_after, h=hashes.SHA256()):
+    n = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    return (x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(key.public_key())
+            .serial_number(1).not_valid_before(NOW + dt.timedelta(days_before))
+            .not_valid_after(NOW + dt.timedelta(days_after))
+            .add_extension(x509.SubjectAlternativeName([
+                x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address(HOST))]), False)
+            .sign(key, h))
+
+
+# ---------------- certificate analysis ----------------
+def test_cert_expired_and_small_rsa():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(rsa.generate_private_key(65537, 1024), -10, -1))
+    s = statuses(r)
+    assert s["cert.expiry"] == ca.FAIL and s["cert.key"] == ca.FAIL and s["cert.sighash"] == ca.PASS
+
+
+def test_cert_expiring_soon_and_not_yet_valid():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), 2, 10))
+    s = statuses(r)
+    assert s["cert.expiry"] == ca.WARN and s["cert.notbefore"] == ca.FAIL and s["cert.key"] == ca.PASS
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("ECDHE-RSA-AES128-GCM-SHA256", ca.PASS),
+    ("ECDHE-ECDSA-CHACHA20-POLY1305", ca.PASS),
+    ("ECDHE-RSA-AES128-SHA", ca.WARN),
+    ("AES256-GCM-SHA384", ca.WARN),
+    ("DES-CBC3-SHA", ca.FAIL),
+    ("RC4-SHA", ca.FAIL),
+    ("NULL-MD5", ca.FAIL),
+    ("ADH-AES128-SHA", ca.FAIL),
+    ("EXP-RC4-MD5", ca.FAIL),
+])
+def test_classify_cipher(name, expected):
+    assert ca.classify_cipher(name)[0] == expected
+
+
+# ---------------- PQ check (mocked openssl) ----------------
+def test_pq_negotiated(monkeypatch):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="Protocol version: TLSv1.3\nNegotiated TLS1.3 group: X25519MLKEM768\n", stderr=""))
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443)
+    assert statuses(r)["pq.hybrid_kex"] == ca.PASS
+
+
+def test_pq_not_negotiated_is_info_not_vuln(monkeypatch):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout="", stderr="tls_construct_ch: no suitable key share\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443)
+    assert statuses(r)["pq.hybrid_kex"] == ca.INFO
+
+
+def test_pq_classical_group_is_info(monkeypatch):
+    # handshake succeeds (rc 0) but server picked classical X25519 -> not PQ
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="CONNECTION ESTABLISHED\nNegotiated TLS1.3 group: X25519\n", stderr=""))
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443)
+    assert statuses(r)["pq.hybrid_kex"] == ca.INFO
+
+
+def test_pq_skipped_without_openssl35(monkeypatch):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: False)
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443)
+    assert statuses(r)["pq.hybrid_kex"] == ca.SKIP
+
+
+# ---------------- Android ----------------
+NS = "http://schemas.android.com/apk/res/android"
+
+
+def manifest(**attrs):
+    root = ET.Element("manifest")
+    app = ET.SubElement(root, "application")
+    for k, v in attrs.items():
+        app.set(f"{{{NS}}}{k}", v)
+    return root
+
+
+def test_manifest_insecure():
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_manifest(r, manifest(usesCleartextTraffic="true", debuggable="true"), 33)
+    s = statuses(r)
+    assert s["apk.cleartext"] == ca.FAIL and s["apk.debuggable"] == ca.FAIL and s["apk.allowBackup"] == ca.WARN
+
+
+def test_manifest_cleartext_default_old_target_sdk():
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_manifest(r, manifest(allowBackup="false"), 27)
+    s = statuses(r)
+    assert s["apk.cleartext"] == ca.FAIL and s["apk.allowBackup"] == ca.PASS
+
+
+def test_manifest_secure():
+    r = ca.TargetResult("apk", "x")
+    nsc = ca.analyze_manifest(r, manifest(allowBackup="false", networkSecurityConfig="@7F110003"), 34)
+    assert set(statuses(r).values()) == {ca.PASS} and nsc == "@7F110003"
+
+
+def make_dex(strings: list[bytes]) -> bytes:
+    """Minimal .dex with a real string table (header + string_ids + string_data).
+    Strings are stored as they are in compiled apps: uleb128 length, bytes, NUL - no quotes."""
+    header_size, ids_off = 0x70, 0x70
+    data_off = ids_off + 4 * len(strings)
+    ids, data = b"", b""
+    for s in strings:
+        ids += (data_off + len(data)).to_bytes(4, "little")
+        n, enc = len(s), b""
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            enc += bytes([b | (0x80 if n else 0)])
+            if not n:
+                break
+        data += enc + s + b"\x00"
+    hdr = bytearray(header_size)
+    hdr[0:8] = b"dex\n035\x00"
+    hdr[0x38:0x3C] = len(strings).to_bytes(4, "little")
+    hdr[0x3C:0x40] = ids_off.to_bytes(4, "little")
+    return bytes(hdr) + ids + data
+
+
+RISKY_DEX = make_dex([
+    b"AES/ECB/PKCS5Padding", b"DESede/CBC/PKCS5Padding", b"RC4", b"MD5", b"SHA-1",
+    b"Lorg/apache/http/conn/ssl/AllowAllHostnameVerifier;", b"Lcom/example/TrustAllCerts;",
+    b"http://api.example.com/v1", b"http://schemas.android.com/apk/res/android",
+    b"-----BEGIN RSA PRIVATE KEY-----", b"AKIAABCDEFGHIJKLMNOP", b"AES",
+    # a long string (>127 bytes) exercises multi-byte uleb128 lengths
+    b"x" * 200,
+])
+
+
+def test_dex_string_table_parsed():
+    strs = ca.dex_strings(RISKY_DEX)
+    assert b"MD5" in strs and b"x" * 200 in strs and b"SHA-1" in strs
+    assert ca.dex_strings(b"not a dex") is None
+
+
+def test_string_scan_rules_on_real_dex_format():
+    got = {f.check: f.status for f in ca.scan_bytes({"classes.dex": RISKY_DEX})}
+    for rid in ("ecb", "des", "rc4", "md5", "sha1", "trust_all", "no_hostname", "http_url", "private_key", "aws_key"):
+        assert f"code.{rid}" in got, rid
+    assert got["code.aes_default"] == ca.INFO
+
+
+def test_string_scan_no_false_positives_on_substrings():
+    # names that merely *contain* MD5/DES/RC4 must not match
+    dex = make_dex([b"AES/GCM/NoPadding", b"SHA-256", b"getMD5Checksum", b"DESCRIPTION", b"SRC4K", b"HmacSHA256"])
+    out = ca.scan_bytes({"classes.dex": dex})
+    assert [f.status for f in out] == [ca.PASS], out
+
+
+def test_string_scan_clean_and_ignores_schema_urls():
+    out = ca.scan_bytes({"a.xml": b"http://schemas.android.com/apk/res/android https://api.example.com"})
+    assert [f.status for f in out] == [ca.PASS]
+
+
+def test_scan_limit_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(ca, "MAX_SCAN", 1000)
+    p = tmp_path / "big.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("classes.dex", make_dex([b"MD5"]))
+        z.writestr("assets/huge.json", b"{}" * 2000)
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["code.scan_limit"] == ca.INFO and s["code.md5"] == ca.WARN  # dex scanned first
+
+
+def test_audit_apk_zip(tmp_path):
+    p = tmp_path / "app.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("AndroidManifest.xml", b"\x03\x00binary")
+        z.writestr("classes.dex", make_dex([b"AES/ECB/NoPadding", b"http://staging.example.com"]))
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["code.ecb"] == ca.FAIL and s["code.http_url"] == ca.WARN and s["apk.nsc"] == ca.INFO
+    assert "apk.manifest" in s  # SKIP (no androguard) or WARN (parse fail on fake manifest)
+
+
+def test_audit_apk_bad_file(tmp_path):
+    p = tmp_path / "bad.apk"
+    p.write_bytes(b"not a zip")
+    assert statuses(ca.audit_apk(str(p)))["apk.open"] == ca.FAIL
+
+
+# ---------------- iOS ----------------
+def make_ipa(path, info, binary=b""):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Payload/Demo.app/Info.plist", plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+        z.writestr("Payload/Demo.app/Demo", binary)
+
+
+def test_ipa_ats_insecure(tmp_path):
+    p = tmp_path / "a.ipa"
+    make_ipa(p, {"CFBundleExecutable": "Demo", "NSAppTransportSecurity": {
+        "NSAllowsArbitraryLoads": True,
+        "NSExceptionDomains": {"legacy.example.com": {
+            "NSExceptionAllowsInsecureHTTPLoads": True, "NSExceptionMinimumTLSVersion": "TLSv1.0",
+            "NSExceptionRequiresForwardSecrecy": False}}}},
+        # Mach-O imported-symbol strings as they appear in a real binary
+        binary=b"\xcf\xfa\xed\xfe\x00\x00_CC_MD5\x00_CC_SHA1\x00http://legacy.example.com/api\x00")
+    s = statuses(ca.audit_ipa(str(p)))
+    assert s["ios.ats.arbitrary"] == ca.FAIL
+    assert s["ios.ats.domain.legacy.example.com"] == ca.FAIL
+    assert s["ios.ats.tls.legacy.example.com"] == ca.FAIL
+    assert s["ios.ats.fs.legacy.example.com"] == ca.WARN
+    assert s["code.md5"] == ca.WARN and s["code.sha1"] == ca.WARN and s["code.http_url"] == ca.WARN
+
+
+def test_ipa_secure(tmp_path):
+    p = tmp_path / "b.ipa"
+    make_ipa(p, {"CFBundleExecutable": "Demo"}, binary=b"https://api.example.com")
+    assert set(statuses(ca.audit_ipa(str(p))).values()) == {ca.PASS}
+
+
+# ---------------- CLI helpers ----------------
+def test_parse_targets(tmp_path):
+    f = tmp_path / "t.txt"
+    f.write_text("# comment\nsite api.example.com:8443\n\napk build/app.apk\nipa  My App.ipa\n")
+    assert ca.parse_targets(str(f)) == [("site", "api.example.com:8443"), ("apk", "build/app.apk"), ("ipa", "My App.ipa")]
+    f.write_text("host example.com\n")
+    with pytest.raises(ValueError):
+        ca.parse_targets(str(f))
+
+
+@pytest.mark.parametrize("spec,expected", [
+    ("api.example.com", ("api.example.com", 443)),
+    ("api.example.com:8443", ("api.example.com", 8443)),
+    ("[::1]:8443", ("::1", 8443)),
+    ("[::1]", ("::1", 443)),
+    ("::1", ("::1", 443)),
+])
+def test_parse_hostport(spec, expected):
+    assert ca.parse_hostport(spec) == expected
+
+
+def test_exit_codes():
+    r = ca.TargetResult("site", "x")
+    r.add("a", ca.WARN, "")
+    assert ca.exit_code([r], "fail") == 0
+    assert ca.exit_code([r], "warn") == 1
+    assert ca.exit_code([r], "none") == 0
+    r.add("b", ca.FAIL, "")
+    assert ca.exit_code([r], "fail") == 1
+
+
+# ---------------- integration: live local TLS servers ----------------
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait(port):
+    for _ in range(50):
+        try:
+            socket.create_connection((HOST, port), 0.2).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError("server did not start")
+
+
+def _start_openssl_server(binary, args):
+    """Start `openssl s_server`, wait until it listens, return (process, port)."""
+    port = _free_port()
+    p = subprocess.Popen([binary, "s_server", "-accept", f"{HOST}:{port}", "-www", "-quiet", *args],
+                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _wait(port)
+    except RuntimeError:
+        _stop(p)
+        raise
+    return p, port
+
+
+def _stop(p):
+    p.terminate()
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+def _write_pair(tmp, name, key, cert):
+    c, k = tmp / f"{name}.crt", tmp / f"{name}.key"
+    c.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    k.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                    serialization.NoEncryption()))
+    return str(c), str(k)
+
+
+@pytest.fixture(scope="module")
+def strong_server(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("strong")
+    key = ec.generate_private_key(ec.SECP256R1())
+    crt, k = _write_pair(tmp, "s", key, make_cert(key, -1, 200))
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Set-Cookie", "sid=1; Secure; HttpOnly")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    port, hport = _free_port(), _free_port()
+
+    class R(H):
+        def do_GET(self):
+            self.send_response(308)
+            self.send_header("Location", f"https://{HOST}:{port}/")
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer((HOST, port), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")
+    ctx.load_cert_chain(crt, k)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    red = http.server.ThreadingHTTPServer((HOST, hport), R)
+    for s in (srv, red):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield SimpleNamespace(port=port, hport=hport, crt=crt)
+    for s in (srv, red):
+        s.shutdown()
+        s.server_close()
+
+
+@pytest.fixture(scope="module")
+def weak_server(tmp_path_factory):
+    if not OPENSSL:
+        pytest.skip("openssl CLI not on PATH")
+    tmp = tmp_path_factory.mktemp("weak")
+    key = rsa.generate_private_key(65537, 2048)
+    crt, k = _write_pair(tmp, "w", key, make_cert(key, -1, 20))
+    p, port = _start_openssl_server(OPENSSL, ["-cert", crt, "-key", k,
+                                              "-cipher", "ALL:COMPLEMENTOFALL:@SECLEVEL=0", "-no_tls1_3"])
+    yield SimpleNamespace(port=port, crt=crt)
+    _stop(p)
+
+
+def test_live_strong(strong_server):
+    r = ca.audit_site(f"{HOST}:{strong_server.port}", cafile=strong_server.crt, http_port=strong_server.hport)
+    s = statuses(r)
+    assert s["cert.verify"] == ca.PASS
+    # PASS = rejected by the server; SKIP = local OpenSSL can't even offer it
+    assert s["tls.TLSv1.0"] in (ca.PASS, ca.SKIP) and s["tls.TLSv1.1"] in (ca.PASS, ca.SKIP)
+    assert s["tls.TLSv1.3"] == ca.PASS
+    assert all(v == ca.PASS for k, v in s.items() if k.startswith("cipher."))
+    assert s["http.hsts"] == ca.PASS and s["cookie.sid"] == ca.PASS and s["http.redirect"] == ca.PASS
+    assert ca.exit_code([r], "warn") == 0
+
+
+def test_live_weak(weak_server):
+    r = ca.audit_site(f"{HOST}:{weak_server.port}", insecure=True, http_port=0)
+    s = statuses(r)
+    assert s["cert.verify"] == ca.INFO          # self-signed + --insecure
+    assert s["cert.expiry"] == ca.WARN          # 20 days left
+    assert s["tls.TLSv1.3"] == ca.WARN
+    assert s.get("tls.TLSv1.0") in (ca.FAIL, ca.SKIP)  # SKIP if local OpenSSL can't offer 1.0
+    assert s.get("tls.TLSv1.1") in (ca.FAIL, ca.SKIP)
+    assert s["cipher.weak"] == ca.FAIL     # anon/NULL suites
+    assert s["cipher.no_fs"] == ca.WARN    # static RSA key exchange
+    assert s["cipher.cbc"] == ca.WARN      # ECDHE-*-CBC
+    assert s["cipher.strong"] == ca.PASS
+    assert s["pq.hybrid_kex"] in (ca.INFO, ca.SKIP)   # never FAIL: forward-looking check
+    assert s["http.hsts"] == ca.WARN
+    assert ca.exit_code([r], "fail") == 1
+
+
+# ---------------- live PQ check (needs OpenSSL 3.5+) ----------------
+# CRYPTO_AUDIT_OPENSSL overrides; otherwise use the openssl on PATH (skipped
+# below unless it is 3.5+ with ML-KEM).
+OSSL35 = os.environ.get("CRYPTO_AUDIT_OPENSSL") or OPENSSL or "openssl"
+
+
+@pytest.mark.skipif(not ca.openssl_supports_mlkem(OSSL35), reason="OpenSSL 3.5+ not available")
+@pytest.mark.parametrize("groups,expected", [("X25519MLKEM768:X25519", ca.PASS), ("X25519", ca.INFO)])
+def test_live_pq(tmp_path, groups, expected):
+    key = ec.generate_private_key(ec.SECP256R1())
+    crt, k = _write_pair(tmp_path, "pq", key, make_cert(key, -1, 200))
+    p, port = _start_openssl_server(OSSL35, ["-cert", crt, "-key", k, "-groups", groups])
+    try:
+        r = ca.TargetResult("site", "x")
+        ca.check_pq(r, HOST, port, OSSL35)
+        assert statuses(r)["pq.hybrid_kex"] == expected, r.findings
+    finally:
+        _stop(p)
+
+
+def test_unreachable_host():
+    s = statuses(ca.audit_site(f"{HOST}:{_free_port()}"))
+    assert s["connect"] == ca.FAIL
+
+
+def test_live_untrusted_cert_fails_without_insecure(strong_server):
+    # self-signed test cert, no --cafile, no --insecure -> FAIL (not INFO)
+    r = ca.TargetResult("site", "x")
+    ca.check_certificate(r, HOST, strong_server.port, cafile=None, insecure=False)
+    assert statuses(r)["cert.verify"] == ca.FAIL
+
+
+def test_cli_json_html(strong_server, tmp_path):
+    j, h = tmp_path / "r.json", tmp_path / "r.html"
+    rc = ca.main(["--site", f"{HOST}:{strong_server.port}", "--cafile", strong_server.crt,
+                  "--http-port", str(strong_server.hport), "--json", str(j), "--html", str(h), "--no-color"])
+    assert rc == 0
+    data = json.loads(j.read_text())
+    assert data[0]["kind"] == "site" and data[0]["findings"]
+    assert "<table>" in h.read_text()
+
+
+# ======================================================================
+# Coverage for branches with no previous test
+# ======================================================================
+
+# ---------------- HTTP checks (no network: _http is faked) ----------------
+def _headers(raw: str) -> http.client.HTTPMessage:
+    return http.client.parse_headers(io.BytesIO(raw.replace("\n", "\r\n").encode() + b"\r\n"))
+
+
+def _fake_http(monkeypatch, https=None, plain=None):
+    """https/plain: (status, header text) or an Exception to raise."""
+    def fake(host, port, path="/", tls=True, cafile=None, insecure=True):
+        spec = https if tls else plain
+        if isinstance(spec, Exception):
+            raise spec
+        return spec[0], _headers(spec[1])
+    monkeypatch.setattr(ca, "_http", fake)
+
+
+def test_http_hsts_short_max_age(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Strict-Transport-Security: max-age=100\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    assert statuses(r)["http.hsts"] == ca.WARN and "100s" in r.findings[0].detail
+
+
+def test_http_hsts_missing(monkeypatch):
+    _fake_http(monkeypatch, https=(200, ""))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    assert statuses(r)["http.hsts"] == ca.WARN
+
+
+def test_http_cookie_flags(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Set-Cookie: nosec=1; HttpOnly\n"
+                                        "Set-Cookie: nohttp=1; Secure; Path=/\n"
+                                        "Set-Cookie: good=1; secure; HTTPONLY\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    s = statuses(r)
+    assert s["cookie.nosec"] == ca.FAIL and s["cookie.nohttp"] == ca.WARN and s["cookie.good"] == ca.PASS
+
+
+@pytest.mark.parametrize("plain,expected", [
+    ((200, ""), ca.FAIL),                                    # served content over HTTP
+    ((302, "Location: http://h/login\n"), ca.FAIL),          # redirects, but not to https
+    ((301, "Location: HTTPS://h/\n"), ca.PASS),
+    (ConnectionRefusedError("closed"), ca.PASS),             # port 80 not reachable
+])
+def test_http_redirect(monkeypatch, plain, expected):
+    _fake_http(monkeypatch, https=(200, "Strict-Transport-Security: max-age=31536000\n"), plain=plain)
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 80, None, False)
+    assert statuses(r)["http.redirect"] == expected
+
+
+def test_http_fetch_failure(monkeypatch):
+    _fake_http(monkeypatch, https=OSError("reset"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 80, None, False)
+    assert statuses(r) == {"http.fetch": ca.WARN}
+
+
+# ---------------- certificate key / signature types ----------------
+class _SigHashOverride:
+    """Wrap a real cert but report a different signature hash. cryptography no
+    longer *creates* SHA-1/MD5-signed certificates, but servers can still present them."""
+    def __init__(self, cert, h):
+        self._cert, self._h = cert, h
+
+    def __getattr__(self, name):
+        return getattr(self._cert, name)
+
+    @property
+    def signature_hash_algorithm(self):
+        if isinstance(self._h, Exception):
+            raise self._h
+        return self._h
+
+
+@pytest.mark.parametrize("h,expected", [(hashes.SHA1(), ca.FAIL), (hashes.MD5(), ca.FAIL)])
+def test_cert_weak_signature_hash(h, expected):
+    key = ec.generate_private_key(ec.SECP256R1())
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, _SigHashOverride(make_cert(key, -1, 100), h))
+    assert statuses(r)["cert.sighash"] == expected
+
+
+def test_cert_unknown_signature_hash_does_not_crash():
+    key = ec.generate_private_key(ec.SECP256R1())
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, _SigHashOverride(make_cert(key, -1, 100), ValueError("unsupported")))
+    assert statuses(r)["cert.sighash"] == ca.PASS and "unknown" in r.findings[-1].detail
+
+
+@pytest.mark.filterwarnings("ignore:DSA is deprecated")
+def test_cert_dsa_key():
+    key = dsa.generate_private_key(2048)
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(key, -1, 100))
+    assert statuses(r)["cert.key"] == ca.FAIL
+
+
+def test_cert_ed25519_key():
+    key = ed25519.Ed25519PrivateKey.generate()
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(key, -1, 100, h=None))
+    s = statuses(r)
+    assert s["cert.key"] == ca.PASS and s["cert.sighash"] == ca.PASS
+    assert "Ed25519" in next(f.detail for f in r.findings if f.check == "cert.key")
+
+
+def test_cert_small_ec_key():
+    try:
+        key = ec.generate_private_key(ec.SECP192R1())
+    except Exception:
+        pytest.skip("P-192 not supported by this OpenSSL build")
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(key, -1, 100))
+    assert statuses(r)["cert.key"] == ca.FAIL
+
+
+def test_cert_rsa_2048_passes_and_long_validity():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(rsa.generate_private_key(65537, 2048), -1, 100))
+    s = statuses(r)
+    assert s["cert.key"] == ca.PASS and s["cert.expiry"] == ca.PASS and "cert.notbefore" not in s
+
+
+# ---------------- iOS ATS ----------------
+def test_ats_web_content_and_media_exceptions():
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {"NSAppTransportSecurity": {"NSAllowsArbitraryLoadsInWebContent": True,
+                                                 "NSAllowsArbitraryLoadsForMedia": True}})
+    s = statuses(r)
+    assert s["ios.ats.arbitrary"] == ca.PASS
+    assert s["ios.ats.NSAllowsArbitraryLoadsInWebContent"] == ca.WARN
+    assert s["ios.ats.NSAllowsArbitraryLoadsForMedia"] == ca.WARN
+
+
+def test_ats_temporary_exception_keys():
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {"NSAppTransportSecurity": {"NSExceptionDomains": {"old.example.com": {
+        "NSTemporaryExceptionAllowsInsecureHTTPLoads": True,
+        "NSTemporaryExceptionMinimumTLSVersion": "TLSv1.1"}}}})
+    s = statuses(r)
+    assert s["ios.ats.domain.old.example.com"] == ca.FAIL and s["ios.ats.tls.old.example.com"] == ca.FAIL
+
+
+def test_ats_safe_domain_exception_has_no_findings():
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {"NSAppTransportSecurity": {"NSExceptionDomains": {"ok.example.com": {
+        "NSIncludesSubdomains": True, "NSExceptionMinimumTLSVersion": "TLSv1.2"}}}})
+    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS}
+
+
+def test_ats_missing_dict_is_secure():
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {"NSAppTransportSecurity": None})
+    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS}
+
+
+def test_audit_ipa_bad_file(tmp_path):
+    p = tmp_path / "bad.ipa"
+    p.write_bytes(b"not a zip")
+    assert statuses(ca.audit_ipa(str(p)))["ipa.open"] == ca.FAIL
+
+
+def test_audit_ipa_without_info_plist(tmp_path):
+    p = tmp_path / "noplist.ipa"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("Payload/Demo.app/Demo", b"binary")
+        z.writestr("Payload/Demo.app/Frameworks/X.framework/Info.plist", b"nested, not the app's")
+    assert statuses(ca.audit_ipa(str(p))) == {"ipa.plist": ca.FAIL}
+
+
+def test_audit_ipa_scans_only_main_executable_and_known_ext(tmp_path):
+    p = tmp_path / "c.ipa"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("Payload/Demo.app/Info.plist", plistlib.dumps({"CFBundleExecutable": "Demo"}))
+        z.writestr("Payload/Demo.app/Demo", b"https://ok.example.com")
+        z.writestr("Payload/Demo.app/OtherBinary", b"_CC_MD5")       # not the executable, no ext
+        z.writestr("Payload/Demo.app/config.json", b'{"u": "http://cfg.example.com"}')
+    s = statuses(ca.audit_ipa(str(p)))
+    assert "code.md5" not in s and s["code.http_url"] == ca.WARN
+
+
+# ---------------- Android Network Security Config ----------------
+def test_audit_apk_with_nsc_file(tmp_path):
+    p = tmp_path / "nsc.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("AndroidManifest.xml", b"\x03\x00binary")
+        z.writestr("res/xml/network_security_config.xml", b"<network-security-config/>")
+        z.writestr("classes.dex", make_dex([b"AES/GCM/NoPadding"]))
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["apk.nsc"] == ca.PASS and s["code.scan"] == ca.PASS
+
+
+def test_audit_apk_ignores_meta_inf(tmp_path):
+    p = tmp_path / "signed.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("META-INF/CERT.txt", b"MD5\nhttp://signer.example.com")
+        z.writestr("classes.dex", make_dex([b"SHA-256"]))
+    s = statuses(ca.audit_apk(str(p)))
+    assert "code.md5" not in s and "code.http_url" not in s
+
+
+# ---------------- string-rule variants ----------------
+@pytest.mark.parametrize("string,rule", [
+    (b"ASIAABCDEFGHIJKLMNOP", "aws_key"),
+    (b"PBEWithMD5AndDES", "des"),
+    (b"PBEWithSHA1AndDESede", "des"),
+    (b"DES/CBC/PKCS5Padding", "des"),
+    (b"TripleDES", "des"),
+    (b"ARC4", "rc4"),
+    (b"ARCFOUR/ECB/NoPadding", "rc4"),
+    (b"HmacMD5", "md5"),
+    (b"MD5withRSA", "md5"),
+    (b"_CC_MD5_Init", "md5"),
+    (b"CC_MD5_Final", "md5"),
+    (b"SHA1", "sha1"),
+    (b"HmacSHA1", "sha1"),
+    (b"SHA1withECDSA", "sha1"),
+    (b"_CC_SHA1_Update", "sha1"),
+    (b"Lorg/apache/http/conn/ssl/NoopHostnameVerifier;", "no_hostname"),
+    (b"ALLOW_ALL_HOSTNAME_VERIFIER", "no_hostname"),
+    (b"setAllowsAnyHTTPSCertificate:forHost:", "trust_all"),
+    (b"-----BEGIN EC PRIVATE KEY-----", "private_key"),
+    (b"-----BEGIN OPENSSH PRIVATE KEY-----", "private_key"),
+    (b"-----BEGIN PRIVATE KEY-----", "private_key"),
+    (b"-----BEGIN ENCRYPTED PRIVATE KEY-----", "private_key"),
+    (b"Blowfish/ECB/PKCS5Padding", "ecb"),
+])
+def test_string_rule_variants(string, rule):
+    got = {f.check for f in ca.scan_bytes({"classes.dex": make_dex([string])})}
+    assert f"code.{rule}" in got, got
+
+
+@pytest.mark.parametrize("string", [
+    b"-----BEGIN PUBLIC KEY-----", b"-----BEGIN CERTIFICATE-----", b"AKIA1234", b"SHA-512",
+    b"HmacSHA512", b"PBKDF2WithHmacSHA256", b"AES/CBC/PKCS5Padding",
+])
+def test_string_rule_non_matches(string):
+    out = ca.scan_bytes({"classes.dex": make_dex([string])})
+    assert [f.check for f in out] == ["code.scan"], out
+
+
+@pytest.mark.parametrize("url", [
+    b"http://localhost:8080/x", b"http://127.0.0.1/x", b"http://10.0.2.2:3000", b"http://www.w3.org/2000/svg",
+    b"http://ns.adobe.com/xap/1.0/", b"http://www.apple.com/DTDs/PropertyList-1.0.dtd", b"http://xmlpull.org/v1",
+])
+def test_http_url_allowlist(url):
+    out = ca.scan_bytes({"a.xml": url})
+    assert [f.check for f in out] == ["code.scan"], out
+
+
+def test_scan_sample_and_file_lists_are_capped():
+    blobs = {f"f{i}.txt": f"http://h{i}.example.com".encode() for i in range(8)}
+    (f,) = ca.scan_bytes(blobs)
+    assert f.check == "code.http_url" and "..." in f.detail and f.detail.count("example.com") == 5
+
+
+# ---------------- malformed dex robustness ----------------
+def test_dex_header_claims_too_many_strings():
+    dex = bytearray(make_dex([b"MD5"]))
+    dex[0x38:0x3C] = (10_000).to_bytes(4, "little")
+    assert ca.dex_strings(bytes(dex)) is None
+    # falls back to printable-run extraction instead of crashing
+    assert any(f.check == "code.md5" for f in ca.scan_bytes({"classes.dex": bytes(dex)}))
+
+
+def test_dex_truncated_string_data_is_skipped():
+    dex = make_dex([b"MD5", b"SHA-1-and-a-long-tail"])
+    strs = ca.dex_strings(dex[:-5])  # last string loses its terminating NUL
+    assert strs == [b"MD5"]
+
+
+def test_dex_string_offset_out_of_range():
+    dex = bytearray(make_dex([b"MD5", b"RC4"]))
+    dex[0x70 + 4:0x70 + 8] = (0xFFFFFF).to_bytes(4, "little")  # second id points past EOF
+    assert ca.dex_strings(bytes(dex)) == [b"MD5"]
+
+
+@pytest.mark.parametrize("data", [b"", b"dex\n", b"dex\n035\x00" + b"\x00" * 10])
+def test_dex_too_short(data):
+    assert ca.dex_strings(data) is None
+
+
+# ---------------- bad host:port input ----------------
+@pytest.mark.parametrize("spec", ["host:abc", "[::1]:x", "host:"])
+def test_parse_hostport_rejects_bad_port(spec):
+    with pytest.raises(ValueError):
+        ca.parse_hostport(spec)
+
+
+@pytest.mark.xfail(strict=True, raises=ValueError,
+                   reason="known bug: bad --site port crashes with a traceback instead of an argparse error")
+def test_cli_bad_site_port_is_a_usage_error():
+    with pytest.raises(SystemExit) as e:
+        ca.main(["--site", "host:abc", "--no-color"])
+    assert e.value.code == 2
+
+
+# ---------------- openssl_supports_mlkem ----------------
+def test_mlkem_probe_missing_binary(monkeypatch):
+    monkeypatch.setattr(ca.shutil, "which", lambda b: None)
+    assert ca.openssl_supports_mlkem("nope") is False
+
+
+@pytest.mark.parametrize("out,expected", [
+    ("  ML-KEM-512 @ default\n  ML-KEM-768 @ default\n  X25519MLKEM768 @ default\n", True),
+    ("  RSA @ default\n  EC @ default\n", False),
+    ("", False),
+])
+def test_mlkem_probe_parses_output(monkeypatch, out, expected):
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=out, stderr="", returncode=0))
+    assert ca.openssl_supports_mlkem() is expected
+
+
+def test_mlkem_probe_subprocess_error(monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("openssl", 10)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", boom)
+    assert ca.openssl_supports_mlkem() is False
+
+
+@pytest.mark.parametrize("line", ["Server Temp Key: X25519MLKEM768, 1216 bits", "group: X25519MLKEM768"])
+def test_pq_output_format_variants(monkeypatch, line):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=line + "\n", stderr="", returncode=0))
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443)
+    assert statuses(r)["pq.hybrid_kex"] == ca.PASS
+
+
+def test_pq_ipv6_host_is_bracketed(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+
+    def run(cmd, **k):
+        seen["cmd"] = cmd
+        return SimpleNamespace(stdout="", stderr="", returncode=1)
+    monkeypatch.setattr(ca.subprocess, "run", run)
+    ca.check_pq(ca.TargetResult("site", "x"), "::1", 8443)
+    assert seen["cmd"][seen["cmd"].index("-connect") + 1] == "[::1]:8443"
+
+
+# ---------------- CLI and reports ----------------
+def test_cli_no_targets_is_usage_error(capsys):
+    with pytest.raises(SystemExit) as e:
+        ca.main([])
+    assert e.value.code == 2 and "no targets" in capsys.readouterr().err
+
+
+def test_cli_targets_file_and_exit_codes(tmp_path, capsys):
+    apk = tmp_path / "risky.apk"
+    with zipfile.ZipFile(apk, "w") as z:
+        z.writestr("classes.dex", make_dex([b"MD5"]))  # WARN only
+    ipa = tmp_path / "secure.ipa"
+    make_ipa(ipa, {"CFBundleExecutable": "Demo"}, binary=b"https://api.example.com")
+    tf = tmp_path / "targets.txt"
+    tf.write_text(f"apk {apk}   # trailing comment\nipa {ipa}\n")
+
+    assert ca.main(["--targets", str(tf), "--no-color"]) == 0                     # default --fail-on fail
+    assert ca.main(["--targets", str(tf), "--no-color", "--fail-on", "warn"]) == 1
+    out = capsys.readouterr().out
+    assert f"[apk] {apk}" in out and f"[ipa] {ipa}" in out and "code.md5" in out
+
+
+def test_cli_bad_targets_file(tmp_path):
+    tf = tmp_path / "t.txt"
+    tf.write_text("site\n")  # kind with no value
+    with pytest.raises(ValueError):
+        ca.main(["--targets", str(tf)])
+
+
+def _sample_results():
+    r = ca.TargetResult("site", "<script>alert(1)</script>:443")
+    r.add("cookie.<img src=x>", ca.FAIL, "detail with <b>tags</b> & \"quotes\"", "fix <now>")
+    r.add("ok.check", ca.PASS, "all good")
+    r.add("skipped", ca.SKIP, "not run")
+    r.add("note", ca.INFO, "info only", "maybe do X")
+    return [r]
+
+
+def test_print_console_hides_pass_and_skip_unless_verbose(capsys):
+    ca.print_console(_sample_results(), color=False)
+    out = capsys.readouterr().out
+    assert "cookie.<img src=x>" in out and "fix: fix <now>" in out and "fix: maybe do X" in out
+    assert "ok.check" not in out and "skipped" not in out
+    assert "summary: FAIL=1, WARN=0, INFO=1, PASS=1" in out
+    assert "\033[" not in out
+
+    ca.print_console(_sample_results(), color=False, verbose=True)
+    out = capsys.readouterr().out
+    assert "ok.check" in out and "skipped" in out
+
+
+def test_print_console_color():
+    buf = io.StringIO()
+    old, sys.stdout = sys.stdout, buf
+    try:
+        ca.print_console(_sample_results(), color=True)
+    finally:
+        sys.stdout = old
+    assert "\033[31mFAIL\033[0m" in buf.getvalue()
+
+
+def test_html_report_escapes_untrusted_text(tmp_path):
+    p = tmp_path / "r.html"
+    ca.write_html(_sample_results(), str(p))
+    doc = p.read_text(encoding="utf-8")
+    assert "<script>" not in doc and "<img" not in doc and "<b>tags" not in doc
+    assert "&lt;script&gt;" in doc and "&lt;img src=x&gt;" in doc and "&amp;" in doc
+    assert doc.count("<tr class='FAIL'>") == 1
+
+
+def test_json_report_shape(tmp_path):
+    apk = tmp_path / "a.apk"
+    with zipfile.ZipFile(apk, "w") as z:
+        z.writestr("classes.dex", make_dex([b"RC4"]))
+    j = tmp_path / "r.json"
+    rc = ca.main(["--apk", str(apk), "--json", str(j), "--no-color"])
+    data = json.loads(j.read_text(encoding="utf-8"))
+    assert rc == 1 and data[0]["kind"] == "apk" and data[0]["worst"] == ca.FAIL
+    assert {"check", "status", "detail", "fix"} <= set(data[0]["findings"][0])
+
+
+def test_exit_code_edge_cases():
+    assert ca.exit_code([], "warn") == 0
+    r = ca.TargetResult("site", "x")
+    assert r.worst == ca.PASS
+    r.add("s", ca.SKIP, "")
+    r.add("i", ca.INFO, "")
+    assert r.worst == ca.INFO and ca.exit_code([r], "warn") == 0

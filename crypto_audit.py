@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""crypto_audit.py - outside-in encryption configuration audit for your own
+web apps, APIs and mobile apps (Android APK / iOS IPA).
+
+Only performs configuration and static checks against systems you are
+authorized to test. No exploitation, no brute force, no server-side access.
+
+Requires: Python 3.10+, `cryptography`. Optional: `androguard` (APK manifest),
+OpenSSL 3.5+ CLI on PATH (hybrid ML-KEM check).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import http.client
+import json
+import os
+import plistlib
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import warnings
+import zipfile
+from dataclasses import asdict, dataclass, field
+
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+
+# Probing legacy TLS versions is the point of this tool; silence the stdlib warning.
+warnings.filterwarnings("ignore", category=DeprecationWarning, message=r"ssl\.TLSVersion")
+
+PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
+SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, WARN: 2, FAIL: 3}
+TIMEOUT = 8.0
+
+
+@dataclass
+class Finding:
+    check: str
+    status: str
+    detail: str
+    fix: str = ""
+
+
+@dataclass
+class TargetResult:
+    kind: str  # site | apk | ipa
+    target: str
+    findings: list[Finding] = field(default_factory=list)
+
+    def add(self, check, status, detail, fix=""):
+        self.findings.append(Finding(check, status, detail, fix))
+
+    @property
+    def worst(self) -> str:
+        return max((f.status for f in self.findings), key=SEVERITY_ORDER.get, default=PASS)
+
+
+# --------------------------------------------------------------------------
+# TLS / web checks
+# --------------------------------------------------------------------------
+TLS_VERSIONS = [
+    ("TLSv1.0", ssl.TLSVersion.TLSv1, FAIL),
+    ("TLSv1.1", ssl.TLSVersion.TLSv1_1, FAIL),
+    ("TLSv1.2", ssl.TLSVersion.TLSv1_2, None),
+    ("TLSv1.3", ssl.TLSVersion.TLSv1_3, None),
+]
+WEAK_CIPHER_RE = re.compile(r"RC4|DES|NULL|EXP|MD5|ADH|AECDH|anon|PSK|SRP|IDEA|SEED", re.I)
+
+
+def _probe_ctx(cafile=None, verify=False) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if verify:
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        if cafile:
+            ctx.load_verify_locations(cafile)
+        else:
+            ctx.load_default_certs()
+    else:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _legacy_ctx() -> ssl.SSLContext:
+    """Context that lets the *client* offer old protocols/ciphers so we can see
+    what the server accepts."""
+    ctx = _probe_ctx()
+    try:
+        ctx.set_ciphers("ALL:COMPLEMENTOFALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        ctx.set_ciphers("ALL")
+    try:
+        ctx.options &= ~ssl.OP_NO_SSLv3  # harmless if unsupported
+    except (AttributeError, ValueError):
+        pass
+    return ctx
+
+
+def _handshake(host, port, ctx, sni=True):
+    with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host if sni else None) as s:
+            return s.version(), s.cipher(), s.getpeercert(binary_form=True)
+
+
+def _client_ciphers_tls12() -> list[str]:
+    ctx = _legacy_ctx()
+    return sorted({c["name"] for c in ctx.get_ciphers() if c["protocol"] != "TLSv1.3"})
+
+
+def check_certificate(res, host, port, cafile, insecure):
+    try:
+        _handshake(host, port, _probe_ctx(cafile, verify=True))
+        res.add("cert.verify", PASS, "Certificate chain and hostname verified")
+    except ssl.SSLCertVerificationError as e:
+        status = INFO if insecure else FAIL
+        res.add("cert.verify", status, f"Verification failed: {e.verify_message}",
+                "Use a certificate from a trusted CA (or pass --cafile for an internal CA); "
+                "ensure the SAN matches the hostname.")
+    except (OSError, ssl.SSLError) as e:
+        res.add("cert.verify", WARN, f"Could not complete verified handshake: {e}")
+
+    try:
+        _, _, der = _handshake(host, port, _legacy_ctx())
+    except (OSError, ssl.SSLError) as e:
+        res.add("cert.fetch", FAIL, f"Could not fetch certificate: {e}")
+        return
+    cert = x509.load_der_x509_certificate(der)
+    analyze_cert(res, cert)
+
+
+def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    not_after = cert.not_valid_after_utc
+    days = (not_after - now).days
+    if days < 0:
+        res.add("cert.expiry", FAIL, f"Expired {-days} days ago ({not_after:%Y-%m-%d})",
+                "Renew the certificate and automate renewal (e.g. ACME).")
+    elif days < 30:
+        res.add("cert.expiry", WARN, f"Expires in {days} days ({not_after:%Y-%m-%d})",
+                "Renew soon and automate renewal.")
+    else:
+        res.add("cert.expiry", PASS, f"Valid for {days} more days")
+    if cert.not_valid_before_utc > now:
+        res.add("cert.notbefore", FAIL, "Certificate is not yet valid", "Check issuance date / clock.")
+
+    key = cert.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        bits = key.key_size
+        st = FAIL if bits < 2048 else PASS
+        res.add("cert.key", st, f"RSA {bits}-bit", "Use RSA >= 2048 (3072 preferred) or ECDSA P-256." if st != PASS else "")
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        bits = key.curve.key_size
+        st = FAIL if bits < 256 else PASS
+        res.add("cert.key", st, f"ECDSA {key.curve.name}", "Use P-256 or stronger." if st != PASS else "")
+    elif isinstance(key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+        res.add("cert.key", PASS, type(key).__name__.replace("PublicKey", ""))
+    elif isinstance(key, dsa.DSAPublicKey):
+        res.add("cert.key", FAIL, f"DSA {key.key_size}-bit", "Replace DSA with ECDSA or RSA.")
+    else:
+        res.add("cert.key", INFO, f"Key type {type(key).__name__}")
+
+    try:
+        h = cert.signature_hash_algorithm
+        name = h.name if h else "none (EdDSA/PQ)"
+    except Exception:  # unsupported algorithm
+        name = "unknown"
+    if name in ("md5", "sha1"):
+        res.add("cert.sighash", FAIL, f"Signed with {name.upper()}", "Reissue with SHA-256 or better.")
+    else:
+        res.add("cert.sighash", PASS, f"Signature hash: {name}")
+
+
+def check_protocols(res, host, port):
+    supported = []
+    for name, ver, bad in TLS_VERSIONS:
+        ctx = _legacy_ctx()
+        try:
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+        except ValueError:
+            res.add(f"tls.{name}", SKIP, "Local OpenSSL cannot offer this version")
+            continue
+        try:
+            _handshake(host, port, ctx)
+            ok = True
+        except (ssl.SSLError, OSError):
+            ok = False
+        if ok:
+            supported.append(name)
+            if bad:
+                res.add(f"tls.{name}", bad, f"{name} accepted",
+                        "Disable TLS 1.0/1.1; allow only TLS 1.2 and 1.3.")
+            else:
+                res.add(f"tls.{name}", PASS, f"{name} supported")
+        elif name == "TLSv1.3":
+            res.add("tls.TLSv1.3", WARN, "TLS 1.3 not supported", "Enable TLS 1.3.")
+        elif name == "TLSv1.2":
+            res.add("tls.TLSv1.2", INFO, "TLS 1.2 not supported (fine if 1.3-only)")
+        else:
+            res.add(f"tls.{name}", PASS, f"{name} rejected")
+    return supported
+
+
+def classify_cipher(name: str) -> tuple[str, str]:
+    """Return (status, reason) for a TLS 1.2-and-below OpenSSL cipher name."""
+    if WEAK_CIPHER_RE.search(name):
+        return FAIL, "weak/broken algorithm"
+    if not (name.startswith("ECDHE") or name.startswith("DHE")):
+        return WARN, "no forward secrecy (static RSA/ECDH key exchange)"
+    if not ("GCM" in name or "CHACHA20" in name or "CCM" in name):
+        return WARN, "CBC / non-AEAD mode"
+    return PASS, "strong"
+
+
+def check_ciphers(res, host, port, supported):
+    versions = [v for v in ("TLSv1.2", "TLSv1.1", "TLSv1.0") if v in supported]
+    if not versions:
+        res.add("cipher.enum", SKIP, "No TLS <=1.2 protocol accepted; nothing to enumerate")
+        return
+    accepted = set()
+    vmap = {n: v for n, v, _ in TLS_VERSIONS}
+    for vname in versions:
+        for cipher in _client_ciphers_tls12():
+            ctx = _probe_ctx()
+            try:
+                ctx.set_ciphers(cipher + ":@SECLEVEL=0")
+                ctx.minimum_version = ctx.maximum_version = vmap[vname]
+                _handshake(host, port, ctx)
+                accepted.add(cipher)
+            except (ssl.SSLError, OSError, ValueError):
+                continue
+    if not accepted:
+        res.add("cipher.enum", INFO, "No TLS 1.2 ciphers negotiated from local cipher list")
+        return
+    groups: dict[tuple[str, str], list[str]] = {}
+    for c in sorted(accepted):
+        groups.setdefault(classify_cipher(c), []).append(c)
+    ids = {"weak/broken algorithm": "weak", "no forward secrecy (static RSA/ECDH key exchange)": "no_fs",
+           "CBC / non-AEAD mode": "cbc", "strong": "strong"}
+    for (st, why), names in sorted(groups.items(), key=lambda kv: -SEVERITY_ORDER[kv[0][0]]):
+        fix = "" if st == PASS else "Restrict to ECDHE with AES-GCM or ChaCha20-Poly1305."
+        res.add(f"cipher.{ids[why]}", st, f"{len(names)} accepted, {why}: {', '.join(names)}", fix)
+
+
+def openssl_supports_mlkem(binary="openssl") -> bool:
+    path = shutil.which(binary)
+    if not path:
+        return False
+    try:
+        out = subprocess.run([path, "list", "-kem-algorithms"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "ML-KEM" in out.upper() or "MLKEM" in out.upper()
+
+
+def check_pq(res, host, port, openssl_bin="openssl"):
+    if not openssl_supports_mlkem(openssl_bin):
+        res.add("pq.hybrid_kex", SKIP, "OpenSSL 3.5+ with ML-KEM not found; hybrid PQ check skipped",
+                "Install OpenSSL 3.5+ or pass --openssl /path/to/openssl.")
+        return
+    hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    cmd = [shutil.which(openssl_bin), "s_client", "-connect", hp, "-servername", host,
+           "-groups", "X25519MLKEM768", "-tls1_3", "-brief"]
+    try:
+        p = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=15)
+        out = p.stdout + p.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        res.add("pq.hybrid_kex", SKIP, f"openssl s_client failed: {e}")
+        return
+    m = re.search(r"(?:Negotiated TLS1\.3 group|Server Temp Key|group):\s*([\w-]+)", out, re.I)
+    if m and "MLKEM" in m.group(1).upper():
+        res.add("pq.hybrid_kex", PASS, f"Hybrid {m.group(1)} key exchange negotiated")
+    else:
+        got = m.group(1) if m else "handshake failed"
+        res.add("pq.hybrid_kex", INFO, f"Hybrid ML-KEM not negotiated ({got}). Recommended, not a current vulnerability.",
+                "Enable X25519MLKEM768 (OpenSSL 3.5+, BoringSSL, recent nginx/Caddy/CDNs) as part of PQ migration.")
+
+
+def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
+    if tls:
+        ctx = _probe_ctx(cafile, verify=not insecure)
+        conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
+    try:
+        conn.request("GET", path, headers={"User-Agent": "crypto-audit/1.0"})
+        r = conn.getresponse()
+        r.read(65536)
+        return r.status, r.headers
+    finally:
+        conn.close()
+
+
+def check_http(res, host, port, http_port, cafile, insecure):
+    try:
+        status, headers = _http(host, port, cafile=cafile, insecure=True)
+    except Exception as e:
+        res.add("http.fetch", WARN, f"HTTPS request failed: {e}")
+        return
+    hsts = headers.get("Strict-Transport-Security")
+    if not hsts:
+        res.add("http.hsts", WARN, "No Strict-Transport-Security header",
+                "Add 'Strict-Transport-Security: max-age=31536000; includeSubDomains'.")
+    else:
+        m = re.search(r"max-age=(\d+)", hsts)
+        age = int(m.group(1)) if m else 0
+        if age < 15552000:
+            res.add("http.hsts", WARN, f"HSTS max-age too short ({age}s)", "Use max-age >= 15552000 (180 days).")
+        else:
+            res.add("http.hsts", PASS, f"HSTS: {hsts}")
+
+    for raw in headers.get_all("Set-Cookie") or []:
+        name = raw.split("=", 1)[0].strip()
+        attrs = [a.strip().lower() for a in raw.split(";")[1:]]
+        missing = [f for f in ("secure", "httponly") if f not in attrs]
+        if "secure" in missing:
+            res.add(f"cookie.{name}", FAIL, "Cookie missing Secure flag", "Set the Secure attribute.")
+        elif missing:
+            res.add(f"cookie.{name}", WARN, "Cookie missing HttpOnly flag",
+                    "Set HttpOnly unless JavaScript must read it.")
+        else:
+            res.add(f"cookie.{name}", PASS, "Secure and HttpOnly set")
+
+    if http_port == 0:
+        return
+    try:
+        st, h = _http(host, http_port, tls=False)
+    except Exception:
+        res.add("http.redirect", PASS, f"Plain HTTP port {http_port} not reachable")
+        return
+    loc = h.get("Location", "")
+    if st in (301, 302, 307, 308) and loc.lower().startswith("https://"):
+        res.add("http.redirect", PASS, f"HTTP redirects to HTTPS ({st})")
+    else:
+        res.add("http.redirect", FAIL, f"HTTP on port {http_port} served status {st} without HTTPS redirect",
+                "Redirect all plain-HTTP requests to HTTPS (301/308).")
+
+
+def parse_hostport(spec: str, default=443) -> tuple[str, int]:
+    """'host', 'host:8443', '[::1]:8443', '::1' -> (host, port)."""
+    spec = spec.strip()
+    if spec.startswith("["):
+        host, _, rest = spec[1:].partition("]")
+        return host, int(rest[1:]) if rest.startswith(":") else default
+    if spec.count(":") == 1:
+        host, port = spec.split(":")
+        return host, int(port)
+    return spec, default
+
+
+def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80):
+    host, port = parse_hostport(spec)
+    res = TargetResult("site", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+    try:
+        socket.create_connection((host, port), timeout=TIMEOUT).close()
+    except OSError as e:
+        res.add("connect", FAIL, f"Cannot connect: {e}")
+        return res
+    check_certificate(res, host, port, cafile, insecure)
+    supported = check_protocols(res, host, port)
+    check_ciphers(res, host, port, supported)
+    check_pq(res, host, port, openssl_bin)
+    check_http(res, host, port, http_port, cafile, insecure)
+    return res
+
+
+# --------------------------------------------------------------------------
+# Mobile static string scan
+# --------------------------------------------------------------------------
+# Rules run against *extracted strings*, one per line (re.M), so `^MD5$` means
+# "a string constant that is exactly MD5" - which is how Cipher/MessageDigest
+# transformation names appear in compiled dex and Mach-O binaries (no quotes).
+_T = r"(?:/[A-Za-z0-9]+)?(?:/[A-Za-z0-9]+)?"  # optional /MODE/PADDING suffix
+STRING_RULES = [
+    ("http_url", WARN, re.compile(rb"http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com|www\.w3\.org|ns\.adobe\.com|www\.apple\.com/DTDs|xml\.org|apache\.org|schemas\.xmlsoap\.org|purl\.org|xmlpull\.org)[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+     "Plain-HTTP URL", "Use https:// for all endpoints."),
+    ("ecb", FAIL, re.compile(rb"^[A-Za-z0-9]+/ECB/[A-Za-z0-9]+$", re.M), "ECB mode cipher transformation", "Use AES-GCM."),
+    ("aes_default", INFO, re.compile(rb"^AES$", re.M), "Bare \"AES\" string (Cipher.getInstance(\"AES\") defaults to AES/ECB; also used legitimately by SecretKeySpec/KeyGenerator)",
+     "Verify every Cipher.getInstance call names an explicit mode, e.g. AES/GCM/NoPadding."),
+    ("des", FAIL, re.compile(rb"^(?:DES|DESede|TripleDES|3DES)" + _T.encode() + rb"$|^PBEWith\w*DES\w*$", re.M), "DES/3DES usage", "Use AES-GCM."),
+    ("rc4", FAIL, re.compile(rb"^(?:RC4|ARC4|ARCFOUR)" + _T.encode() + rb"$", re.M), "RC4 usage", "Use AES-GCM or ChaCha20-Poly1305."),
+    ("md5", WARN, re.compile(rb"^(?:MD5|HmacMD5|MD5withRSA)$|^_?CC_MD5(?:_Init|_Update|_Final)?$", re.M), "MD5 usage", "Use SHA-256 (or a proper KDF/HMAC)."),
+    ("sha1", WARN, re.compile(rb"^(?:SHA-?1|SHA1withRSA|SHA1withECDSA|HmacSHA1)$|^_?CC_SHA1(?:_Init|_Update|_Final)?$", re.M), "SHA-1 usage", "Use SHA-256 or stronger."),
+    ("trust_all", FAIL, re.compile(rb"TrustAll|trustAllCerts|setAllowsAnyHTTPSCertificate"),
+     "Trust-all / disabled certificate validation (by name; renamed classes are not detected)", "Never disable certificate validation in release builds."),
+    ("no_hostname", FAIL, re.compile(rb"ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier|NoopHostnameVerifier"),
+     "Hostname verification disabled", "Use the default HostnameVerifier / domain validation."),
+    ("private_key", FAIL, re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
+     "Embedded private key", "Remove keys from the app; rotate the exposed key."),
+    ("aws_key", FAIL, re.compile(rb"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "AWS access key ID", "Remove and rotate the key; use short-lived credentials."),
+]
+SCAN_EXT = (".dex", ".so", ".js", ".json", ".xml", ".properties", ".txt", ".html", ".plist", ".strings", ".cfg", ".conf")
+MAX_SCAN = 64 * 1024 * 1024
+_PRINTABLE_RUN = re.compile(rb"[\x20-\x7e]{3,}")
+
+
+def _uleb128(data: bytes, off: int) -> tuple[int, int]:
+    val = shift = 0
+    while True:
+        b = data[off]
+        off += 1
+        val |= (b & 0x7F) << shift
+        if b < 0x80:
+            return val, off
+        shift += 7
+
+
+def dex_strings(data: bytes) -> list[bytes] | None:
+    """Return the string table of a .dex file, or None if it isn't one."""
+    if len(data) < 0x70 or not data.startswith(b"dex\n"):
+        return None
+    size, ids_off = int.from_bytes(data[0x38:0x3C], "little"), int.from_bytes(data[0x3C:0x40], "little")
+    if ids_off + 4 * size > len(data):
+        return None
+    out = []
+    for i in range(size):
+        p = int.from_bytes(data[ids_off + 4 * i: ids_off + 4 * i + 4], "little")
+        try:
+            _, p = _uleb128(data, p)
+            end = data.index(b"\x00", p)
+        except (IndexError, ValueError):
+            continue
+        out.append(data[p:end])
+    return out
+
+
+def extract_strings(data: bytes) -> bytes:
+    """Newline-joined strings: dex string table if possible, else printable runs (like `strings`)."""
+    ds = dex_strings(data)
+    parts = ds if ds is not None else _PRINTABLE_RUN.findall(data)
+    return b"\n".join(s.replace(b"\n", b" ") for s in parts)
+
+
+def scan_bytes(blobs: dict[str, bytes]) -> list[Finding]:
+    hits: dict[str, tuple[set, set]] = {}
+    for fname, data in blobs.items():
+        text = extract_strings(data)
+        for rid, _, rx, _, _ in STRING_RULES:
+            for m in rx.finditer(text):
+                files, samples = hits.setdefault(rid, (set(), set()))
+                files.add(fname)
+                if len(samples) < 5:
+                    samples.add(m.group(0)[:80].decode("latin-1"))
+    out = []
+    for rid, status, _, desc, fix in STRING_RULES:
+        if rid in hits:
+            files, samples = hits[rid]
+            out.append(Finding(f"code.{rid}", status,
+                               f"{desc} in {', '.join(sorted(files)[:3])}{'...' if len(files) > 3 else ''}; e.g. {sorted(samples)}",
+                               fix))
+    if not out:
+        out.append(Finding("code.scan", PASS, f"No risky strings in {len(blobs)} file(s)"))
+    return out
+
+
+def _zip_blobs(z: zipfile.ZipFile, pred, res: TargetResult | None = None) -> dict[str, bytes]:
+    """Read matching members, code (.dex / main binary) first, up to MAX_SCAN bytes."""
+    infos = [i for i in z.infolist() if not i.is_dir() and pred(i.filename)]
+    infos.sort(key=lambda i: (not i.filename.endswith(".dex"), i.file_size))
+    blobs, total, skipped = {}, 0, []
+    for info in infos:
+        if total + info.file_size > MAX_SCAN:
+            skipped.append(info.filename)
+            continue
+        blobs[info.filename] = z.read(info)
+        total += info.file_size
+    if skipped and res is not None:
+        res.add("code.scan_limit", INFO, f"{len(skipped)} file(s) not scanned (size limit {MAX_SCAN >> 20} MiB), "
+                f"e.g. {skipped[:3]}", "Raise MAX_SCAN if these matter.")
+    return blobs
+
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+def audit_apk(path):
+    res = TargetResult("apk", path)
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as e:
+        res.add("apk.open", FAIL, f"Cannot open APK: {e}")
+        return res
+    with z:
+        names = set(z.namelist())
+        try:
+            from androguard.core.apk import APK  # androguard >= 4
+        except ImportError:
+            try:
+                from androguard.core.bytecodes.apk import APK  # androguard 3.x
+            except ImportError:
+                APK = None
+        nsc_attr = None
+        if APK is None:
+            res.add("apk.manifest", SKIP, "androguard not installed; manifest checks skipped",
+                    "pip install androguard")
+        else:
+            try:
+                apk = APK(path)
+                nsc_attr = analyze_manifest(res, apk.get_android_manifest_xml(), apk.get_target_sdk_version())
+            except Exception as e:
+                res.add("apk.manifest", WARN, f"Manifest parse failed: {e}")
+        nsc_file = "res/xml/network_security_config.xml" in names
+        if nsc_attr or nsc_file:
+            res.add("apk.nsc", PASS, "Network Security Config present"
+                    + (f" (android:networkSecurityConfig={nsc_attr})" if nsc_attr else "")
+                    + "; review its <pin-set> and cleartextTrafficPermitted rules (they override the manifest)")
+        else:
+            res.add("apk.nsc", INFO, "No Network Security Config found (no certificate pinning configured)",
+                    "Consider a Network Security Config with pinning for your own API domains.")
+        blobs = _zip_blobs(z, lambda n: n.endswith(SCAN_EXT) and not n.startswith("META-INF/"), res)
+    res.findings.extend(scan_bytes(blobs))
+    return res
+
+
+def analyze_manifest(res, manifest, target_sdk):
+    """manifest: lxml/ElementTree element of AndroidManifest.xml."""
+    app = manifest.find("application")
+    attr = (lambda k: app.get(ANDROID_NS + k)) if app is not None else (lambda k: None)
+    ct = attr("usesCleartextTraffic")
+    tsdk = int(target_sdk or 0)
+    if ct == "true":
+        res.add("apk.cleartext", FAIL, "usesCleartextTraffic=true", "Set usesCleartextTraffic=false.")
+    elif ct is None and tsdk < 28:
+        res.add("apk.cleartext", FAIL, f"Cleartext allowed by default (targetSdk {tsdk} < 28)",
+                "Target SDK 28+ or set usesCleartextTraffic=false.")
+    else:
+        res.add("apk.cleartext", PASS, "Cleartext traffic disabled")
+    if attr("debuggable") == "true":
+        res.add("apk.debuggable", FAIL, "android:debuggable=true", "Never ship debuggable builds.")
+    else:
+        res.add("apk.debuggable", PASS, "Not debuggable")
+    ab = attr("allowBackup")
+    if ab != "false":
+        res.add("apk.allowBackup", WARN, f"allowBackup={'true (default)' if ab is None else ab}",
+                "Set allowBackup=false or restrict with dataExtractionRules/fullBackupContent.")
+    else:
+        res.add("apk.allowBackup", PASS, "allowBackup=false")
+    return attr("networkSecurityConfig")
+
+
+def audit_ipa(path):
+    res = TargetResult("ipa", path)
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as e:
+        res.add("ipa.open", FAIL, f"Cannot open IPA: {e}")
+        return res
+    with z:
+        plists = [n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+        if not plists:
+            res.add("ipa.plist", FAIL, "No Payload/*.app/Info.plist found")
+            return res
+        app_dir = plists[0].rsplit("/", 1)[0]
+        info = plistlib.loads(z.read(plists[0]))
+        analyze_ats(res, info)
+        exe = info.get("CFBundleExecutable")
+        exe_path = f"{app_dir}/{exe}" if exe else None
+        blobs = _zip_blobs(z, lambda n: n.startswith(app_dir + "/") and (n == exe_path or n.endswith(SCAN_EXT)), res)
+    res.findings.extend(scan_bytes(blobs))
+    return res
+
+
+def analyze_ats(res, info: dict):
+    ats = info.get("NSAppTransportSecurity", {}) or {}
+    if ats.get("NSAllowsArbitraryLoads"):
+        res.add("ios.ats.arbitrary", FAIL, "NSAllowsArbitraryLoads=true (ATS disabled)",
+                "Remove NSAllowsArbitraryLoads; use per-domain exceptions only if unavoidable.")
+    else:
+        res.add("ios.ats.arbitrary", PASS, "ATS enabled globally")
+    for k in ("NSAllowsArbitraryLoadsInWebContent", "NSAllowsArbitraryLoadsForMedia"):
+        if ats.get(k):
+            res.add(f"ios.ats.{k}", WARN, f"{k}=true", "Remove unless strictly required.")
+    for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
+        if cfg.get("NSExceptionAllowsInsecureHTTPLoads") or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads"):
+            res.add(f"ios.ats.domain.{dom}", FAIL, f"Insecure HTTP allowed for {dom}", "Serve the domain over HTTPS.")
+        mv = cfg.get("NSExceptionMinimumTLSVersion") or cfg.get("NSTemporaryExceptionMinimumTLSVersion")
+        if mv in ("TLSv1.0", "TLSv1.1"):
+            res.add(f"ios.ats.tls.{dom}", FAIL, f"Minimum TLS {mv} for {dom}", "Require TLS 1.2+.")
+        if cfg.get("NSExceptionRequiresForwardSecrecy") is False:
+            res.add(f"ios.ats.fs.{dom}", WARN, f"Forward secrecy not required for {dom}", "Remove the exception.")
+
+
+# --------------------------------------------------------------------------
+# Reporting / CLI
+# --------------------------------------------------------------------------
+COLORS = {PASS: "\033[32m", INFO: "\033[36m", WARN: "\033[33m", FAIL: "\033[31m", SKIP: "\033[90m"}
+
+
+def print_console(results, color=True, verbose=False):
+    for r in results:
+        print(f"\n== [{r.kind}] {r.target} ==")
+        for f in r.findings:
+            if f.status in (PASS, SKIP) and not verbose:
+                continue
+            c, e = (COLORS[f.status], "\033[0m") if color else ("", "")
+            print(f"  {c}{f.status:4}{e}  {f.check}: {f.detail}")
+            if f.fix and f.status in (WARN, FAIL, INFO):
+                print(f"        fix: {f.fix}")
+        counts = {s: sum(f.status == s for f in r.findings) for s in (FAIL, WARN, INFO, PASS)}
+        print("  summary: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+
+
+def write_html(results, path):
+    rows = []
+    for r in results:
+        rows.append(f"<h2>[{r.kind}] {html.escape(r.target)}</h2><table><tr><th>Status</th><th>Check</th><th>Detail</th><th>Fix</th></tr>")
+        for f in r.findings:
+            rows.append(f"<tr class='{f.status}'><td>{f.status}</td><td>{html.escape(f.check)}</td>"
+                        f"<td>{html.escape(f.detail)}</td><td>{html.escape(f.fix)}</td></tr>")
+        rows.append("</table>")
+    css = ("body{font-family:system-ui,sans-serif;margin:2em}table{border-collapse:collapse;width:100%}"
+           "td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}"
+           ".FAIL td:first-child{background:#f8d0d0}.WARN td:first-child{background:#fbeec0}"
+           ".PASS td:first-child{background:#d4f0d4}.INFO td:first-child{background:#d6ecf6}")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Crypto audit</title><style>{css}</style>"
+                 f"</head><body><h1>Encryption audit report</h1><p>Generated {ts}</p>{''.join(rows)}</body></html>")
+
+
+def parse_targets(path):
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or parts[0] not in ("site", "apk", "ipa"):
+                raise ValueError(f"{path}:{n}: expected 'site host[:port]' | 'apk path' | 'ipa path'")
+            out.append((parts[0], parts[1]))
+    return out
+
+
+def exit_code(results, fail_on):
+    worst = max((SEVERITY_ORDER[r.worst] for r in results), default=0)
+    threshold = SEVERITY_ORDER[FAIL if fail_on == "fail" else WARN]
+    return 1 if fail_on != "none" and worst >= threshold else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Outside-in encryption configuration audit (authorized targets only).")
+    ap.add_argument("--site", action="append", default=[], help="host[:port] (default port 443)")
+    ap.add_argument("--apk", action="append", default=[])
+    ap.add_argument("--ipa", action="append", default=[])
+    ap.add_argument("--targets", help="file with lines: site host[:port] | apk path | ipa path")
+    ap.add_argument("--cafile", help="CA bundle for internal CA")
+    ap.add_argument("--insecure", action="store_true", help="treat cert verification failure as INFO (dev self-signed)")
+    ap.add_argument("--http-port", type=int, default=80, help="plain HTTP port for redirect check (0 = skip)")
+    ap.add_argument("--openssl", default="openssl", help="OpenSSL 3.5+ binary for the ML-KEM check")
+    ap.add_argument("--json", help="write JSON report")
+    ap.add_argument("--html", help="write HTML report")
+    ap.add_argument("--fail-on", choices=["fail", "warn", "none"], default="fail")
+    ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true", help="also show PASS/SKIP")
+    a = ap.parse_args(argv)
+
+    targets = [("site", s) for s in a.site] + [("apk", p) for p in a.apk] + [("ipa", p) for p in a.ipa]
+    if a.targets:
+        targets += parse_targets(a.targets)
+    if not targets:
+        ap.error("no targets given")
+
+    results = []
+    for kind, t in targets:
+        if kind == "site":
+            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port))
+        elif kind == "apk":
+            results.append(audit_apk(t))
+        else:
+            results.append(audit_ipa(t))
+
+    print_console(results, color=not a.no_color and sys.stdout.isatty(), verbose=a.verbose)
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as fh:
+            json.dump([{**asdict(r), "worst": r.worst} for r in results], fh, indent=2)
+    if a.html:
+        write_html(results, a.html)
+    return exit_code(results, a.fail_on)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

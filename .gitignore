@@ -1,0 +1,15 @@
+﻿# App builds (too large / not source)
+*.apk
+*.ipa
+
+# Generated audit reports (contain internal findings)
+report.html
+*.html
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local tooling
+.claude/settings.local.json
