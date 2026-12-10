@@ -94,6 +94,9 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **HSTS preload:** when the `preload` directive is present, `max-age` ≥ 31536000 and `includeSubDomains` are required (WARN otherwise)
 - **Cookie scoping:** broken `__Host-` / `__Secure-` prefix rules and `SameSite=None` without `Secure` (WARN, browsers reject the cookie); session-like cookies without `SameSite` or with `Domain` (INFO); default framework session names such as `JSESSIONID` (INFO)
 - **Header hygiene:** obsolete `Expect-CT` / `Public-Key-Pins` (INFO), weak `Referrer-Policy` (`unsafe-url` WARN, others INFO), BREACH precondition: compressed response with a token-like form field (INFO)
+- **Credentials in transit** (landing page and the plain-HTTP response): password forms served over or submitting to HTTP (FAIL), password forms using GET (WARN), secret-looking parameters such as `token`, `password`, `api_key` or `;jsessionid` in links, form actions or `Location` (WARN), `WWW-Authenticate: Basic` over HTTP (FAIL)
+- **JWTs** (decode-only, never verified; tokens are redacted in the report): found in cookies, `Location`, page URLs and the body. `alg: none` (FAIL); `jku`/`x5u`/`jwk` headers, path or SQL characters in `kid`, no `exp`, tokens in URLs, JWE `RSA1_5` or `zip` (WARN); HS* algorithms, lifetime over 24 h, no `aud`, personal data in the payload (INFO)
+- **OIDC:** if `/.well-known/openid-configuration` exists, `none` advertised for ID-token signing (FAIL) or `RSA1_5` for encryption (WARN). The `jwks_uri` is fetched only on the target's own origin: private key members such as `d` or `k` published (FAIL), RSA keys under 2048 bits (FAIL), duplicate `kid`s (WARN)
 - **Cipher preconditions:** suites enabling RSA key exchange (ROBOT), static (EC)DH (Raccoon) and 64-bit block ciphers (Sweet32) are named (INFO). These are preconditions, not tests for the attacks
 
 ### Android (`--apk`)

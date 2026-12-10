@@ -14,6 +14,8 @@ import argparse
 import datetime as dt
 import hashlib
 import html
+import html.parser
+import base64
 import http.client
 import json
 import operator
@@ -29,6 +31,7 @@ import sys
 import warnings
 import zipfile
 import zlib
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
@@ -87,6 +90,20 @@ REFS: dict[str, list[str]] = {
     "http.redirect":  ["CWE-319", "WSTG-CRYP-03"],
     "cookie":         ["WSTG-SESS-02"],
     "http.hsts_preload": ["WSTG-CONF-07"],
+    "http.credentials": ["CWE-319", "WSTG-CRYP-03"],
+    "http.credentials.get": ["CWE-598", "WSTG-CRYP-03"],
+    "http.credentials.url": ["CWE-598", "WSTG-CRYP-03"],
+    "jwt":            ["WSTG-SESS-10"],
+    "jwt.alg_none":   ["CWE-347", "WSTG-SESS-10"],
+    "jwt.exp":        ["CWE-613", "WSTG-SESS-10"],
+    "jwt.pii":        ["CWE-359", "WSTG-SESS-10"],
+    "jwt.in_url":     ["CWE-598", "WSTG-SESS-10"],
+    "jwt.jwe":        ["CWE-327", "WSTG-SESS-10"],
+    "oidc":           ["WSTG-SESS-10"],
+    "oidc.alg_none":  ["CWE-347", "WSTG-SESS-10"],
+    "oidc.rsa1_5":    ["CWE-327", "WSTG-SESS-10"],
+    "oidc.jwks_private": ["CWE-321", "WSTG-SESS-10"],
+    "oidc.jwks_rsa":  ["CWE-326", "WSTG-SESS-10"],
     "http.referrer_policy": ["CWE-200"],
     "http.breach":    ["CVE-2013-3587"],
     "cipher.raccoon": ["CWE-327", "CVE-2020-1968", *_TLS],
@@ -922,6 +939,277 @@ def check_header_hygiene(res, headers, body: bytes = b""):
                 "Mask per-request tokens (XOR with a random pad) or disable compression on such pages.")
 
 
+# --------------------------------------------------------------------------
+# H1 credentials over insecure channels (landing page only)
+# --------------------------------------------------------------------------
+class _PageParser(html.parser.HTMLParser):
+    """Forms (action, method, password field) and URLs from links, sources and form actions."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms: list[dict] = []
+        self.urls: list[str] = []
+        self.base: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "base" and a.get("href") and self.base is None:
+            self.base = a["href"]
+        if tag == "form":
+            self.forms.append({"action": a.get("action", ""), "method": a.get("method", "").lower(), "password": False})
+            if a.get("action"):
+                self.urls.append(a["action"])
+        elif tag == "input" and a.get("type", "").lower() == "password" and self.forms:
+            self.forms[-1]["password"] = True
+        for k in ("href", "src", "action", "formaction"):
+            if tag != "form" and a.get(k):
+                self.urls.append(a[k])
+
+
+SENSITIVE_PARAMS = {"password", "passwd", "pwd", "pass", "token", "access_token", "id_token", "refresh_token",
+                    "reset", "reset_token", "otp", "api_key", "apikey", "secret", "client_secret", "session",
+                    "sessionid", "sid", "jsessionid", "phpsessid", "auth"}
+
+
+def _is_html(headers) -> bool:
+    ct = (headers.get("Content-Type") or "text/html").lower()
+    return "html" in ct
+
+
+def parse_page(body: bytes) -> _PageParser:
+    p = _PageParser()
+    try:
+        p.feed(body.decode("utf-8", "replace"))
+        p.close()
+    except Exception:  # malformed markup: keep what was parsed
+        pass
+    return p
+
+
+def sensitive_url_params(url: str) -> list[str]:
+    parts = urllib.parse.urlsplit(url)
+    keys = [k.lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)]
+    keys += [seg.split("=", 1)[0].lower() for seg in parts.path.split(";")[1:]]  # ;jsessionid=...
+    return sorted({k for k in keys if k in SENSITIVE_PARAMS})
+
+
+def check_credentials(res, page_url: str, headers, body: bytes, over_http: bool = False):
+    loc = headers.get("Location")
+    urls = [loc] if loc else []
+    page = parse_page(body) if body and _is_html(headers) else None
+    if page:
+        base = urllib.parse.urljoin(page_url, page.base or "")
+        for f in page.forms:
+            if not f["password"]:
+                continue
+            target = urllib.parse.urljoin(base, f["action"])
+            if over_http:
+                res.add("http.credentials.form", FAIL, f"Password form served over plain HTTP ({page_url})",
+                        "Serve login pages only over HTTPS (redirect HTTP to HTTPS).")
+            elif urllib.parse.urlsplit(target).scheme == "http":
+                res.add("http.credentials.form", FAIL, f"Password form submits to plain HTTP: {target}",
+                        "Use an https:// form action.")
+            if f["method"] != "post":
+                res.add("http.credentials.get", WARN, f"Password form uses {f['method'].upper() or 'GET (default)'}: "
+                        "credentials end up in the URL, logs and history", "Use method=\"post\".")
+        urls += [urllib.parse.urljoin(base, u) for u in page.urls]
+    leaks = {}
+    for u in urls:
+        keys = sensitive_url_params(u)
+        if keys:
+            parts = urllib.parse.urlsplit(u)
+            leaks.setdefault(f"{parts.scheme}://{parts.netloc}{parts.path.split(';')[0]}", set()).update(keys)
+    if leaks:
+        res.add("http.credentials.url", WARN, "Secret-looking parameters in URLs: "
+                + "; ".join(f"{u} ({', '.join(sorted(k))})" for u, k in sorted(leaks.items())[:5]),
+                "Send secrets in POST bodies or headers, never in URLs.")
+    if over_http:
+        auth = headers.get("WWW-Authenticate") or ""
+        if auth.lower().startswith("basic"):
+            res.add("http.credentials.basic", FAIL, "HTTP Basic authentication requested over plain HTTP "
+                    "(password sent base64-encoded, effectively cleartext)", "Require HTTPS for authenticated paths.")
+
+
+# --------------------------------------------------------------------------
+# H3a JWT decode-only analysis (never verified, never forged)
+# --------------------------------------------------------------------------
+JWS_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+JWE_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+PII_CLAIMS = {"email", "phone", "phone_number", "address", "birthdate", "dob", "ssn", "national_id",
+              "given_name", "family_name", "name", "passport", "tin"}
+_SUSPICIOUS_KID = re.compile(r"\.\.|/|\\|'|\"|;|--|\s|\$\(|`|\|")
+
+
+def _b64json(seg: str):
+    try:
+        v = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+        return v if isinstance(v, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def find_jwts(sources: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    seen, out = set(), []
+    for where, text in sources:
+        for rx in (JWE_RE, JWS_RE):
+            for m in rx.finditer(text or ""):
+                t = m.group(0)
+                if t not in seen and not any(t in s for s in seen):
+                    seen.add(t)
+                    out.append((t, where))
+    return out
+
+
+def analyze_jwt(res, token: str, where: str, now: dt.datetime):
+    parts = token.split(".")
+    header = _b64json(parts[0])
+    if header is None:
+        return
+    label = f"JWT {redact(token)} in {where}"
+    alg = str(header.get("alg", ""))
+    if len(parts) == 5 or "enc" in header:
+        res.add("jwt.found", INFO, f"{label}: JWE alg={alg} enc={header.get('enc')}")
+        if alg == "RSA1_5":
+            res.add("jwt.jwe", WARN, f"{label}: RSA1_5 key encryption (padding-oracle prone, RFC 8725 3.2)",
+                    "Use RSA-OAEP-256 or ECDH-ES.")
+        if "zip" in header:
+            res.add("jwt.jwe", WARN, f"{label}: compression before encryption (zip) can leak plaintext (RFC 8725 3.6)",
+                    "Drop the zip header.")
+        return
+    payload = _b64json(parts[1]) or {}
+    res.add("jwt.found", INFO, f"{label}: alg={alg or '?'}, claims {sorted(payload)[:12]}")
+    if alg.lower() == "none":
+        res.add("jwt.alg_none", FAIL, f"{label}: alg=none (unsigned token)",
+                "Reject unsigned tokens; pin the expected algorithm in the verifier.")
+    elif alg.upper().startswith("HS"):
+        res.add("jwt.alg", INFO, f"{label}: symmetric {alg}; safe only if verifiers never accept an asymmetric "
+                "key for it (algorithm confusion)", "Pin the algorithm per key in the verifier.")
+    keyed = [h for h in ("jku", "x5u", "jwk") if h in header]
+    if keyed:
+        res.add("jwt.key_header", WARN, f"{label}: key-carrying header(s) {keyed}; verifiers must never fetch or "
+                "trust keys named by the token", "Remove them; resolve keys server-side.")
+    kid = header.get("kid")
+    if isinstance(kid, str) and _SUSPICIOUS_KID.search(kid):
+        res.add("jwt.kid", WARN, f"{label}: kid contains path or query characters ({kid[:40]!r}); "
+                "kid injection risk if used in file or DB lookups", "Treat kid as an opaque, allowlisted id.")
+    exp, iat = payload.get("exp"), payload.get("iat")
+    if not isinstance(exp, (int, float)):
+        res.add("jwt.exp", WARN, f"{label}: no exp claim (token never expires)", "Issue short-lived tokens with exp.")
+    else:
+        start = iat if isinstance(iat, (int, float)) else now.timestamp()
+        life = exp - start
+        if life > 86400:
+            res.add("jwt.lifetime", INFO, f"{label}: lifetime {life / 3600:.0f} h", "Prefer access tokens of an hour "
+                    "or less with refresh.")
+    if "aud" not in payload:
+        res.add("jwt.aud", INFO, f"{label}: no aud claim (token not bound to an audience)", "Set and check aud.")
+    pii = sorted(k for k in payload if k.lower() in PII_CLAIMS)
+    if pii:
+        res.add("jwt.pii", INFO, f"{label}: personal data in a readable payload: {pii}",
+                "JWT payloads are only base64; keep personal data out or use JWE.")
+    if where.startswith(("URL", "Location")):
+        res.add("jwt.in_url", WARN, f"{label}: token in a URL (logged by servers, proxies and browsers)",
+                "Send tokens in headers or cookies.")
+
+
+def check_jwts(res, headers, body: bytes, page_urls: list[str], now: dt.datetime):
+    sources = [(f"cookie {parse_set_cookie(c)[0]}", parse_set_cookie(c)[1]) for c in headers.get_all("Set-Cookie") or []]
+    if headers.get("Location"):
+        sources.append(("Location header", headers["Location"]))
+    sources += [("URL in page", u) for u in page_urls]
+    sources.append(("response body", body.decode("utf-8", "replace") if body else ""))
+    for token, where in find_jwts(sources):
+        analyze_jwt(res, token, where, now)
+
+
+# --------------------------------------------------------------------------
+# H4 OIDC discovery and JWKS (two GETs, same origin only)
+# --------------------------------------------------------------------------
+OIDC_PATH = "/.well-known/openid-configuration"
+JWK_PRIVATE = ("d", "p", "q", "dp", "dq", "qi", "k")
+
+
+def _b64int_bits(v) -> int:
+    try:
+        return int.from_bytes(base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)), "big").bit_length()
+    except (ValueError, TypeError):
+        return 0
+
+
+def analyze_oidc(res, conf: dict):
+    for field in ("id_token_signing_alg_values_supported", "userinfo_signing_alg_values_supported"):
+        if "none" in [str(a).lower() for a in conf.get(field) or []]:
+            res.add("oidc.alg_none", FAIL, f"Discovery advertises alg 'none' in {field}",
+                    "Remove 'none'; sign ID tokens (RS256/ES256).")
+    weak = sorted(f for f, v in conf.items() if f.endswith("encryption_alg_values_supported")
+                  and isinstance(v, list) and "RSA1_5" in v)
+    if weak:
+        res.add("oidc.rsa1_5", WARN, f"Discovery advertises RSA1_5 key encryption in {', '.join(weak)}",
+                "Use RSA-OAEP-256 or ECDH-ES.")
+    if not weak and not any(f.check == "oidc.alg_none" for f in res.findings):
+        res.add("oidc.discovery", PASS, f"OIDC discovery found (issuer {conf.get('issuer', '?')}); "
+                "no 'none' or RSA1_5 algorithms advertised")
+
+
+def analyze_jwks(res, jwks: dict, where: str):
+    keys = [k for k in jwks.get("keys") or [] if isinstance(k, dict)]
+    leaked = [(k.get("kid", f"#{i}"), sorted(m for m in JWK_PRIVATE if m in k)) for i, k in enumerate(keys)]
+    leaked = [(kid, m) for kid, m in leaked if m]
+    if leaked:
+        res.add("oidc.jwks_private", FAIL, f"JWKS at {where} publishes private key material: "
+                + "; ".join(f"kid {kid}: {', '.join(m)}" for kid, m in leaked),
+                "Remove the private members now and rotate these keys: anyone can forge tokens with them.")
+    small = [(k.get("kid", f"#{i}"), _b64int_bits(k.get("n", ""))) for i, k in enumerate(keys) if k.get("kty") == "RSA"]
+    small = [(kid, b) for kid, b in small if 0 < b < 2048]
+    if small:
+        res.add("oidc.jwks_rsa", FAIL, "JWKS RSA keys under 2048 bits: "
+                + ", ".join(f"kid {kid} ({b} bits)" for kid, b in small), "Rotate to RSA 2048+ or EC P-256.")
+    kids = [k["kid"] for k in keys if "kid" in k]
+    dups = sorted({k for k in kids if kids.count(k) > 1}, key=str)
+    if dups:
+        res.add("oidc.jwks_kid", WARN, f"Duplicate kid values in JWKS: {', '.join(map(str, dups))} "
+                "(verifiers may pick the wrong key)", "Give every key a unique kid.")
+    if keys and not (leaked or small or dups):
+        res.add("oidc.jwks", PASS, f"JWKS: {len(keys)} public key(s), no private members, RSA >= 2048 bits")
+
+
+def _json_get(host, port, path, cafile):
+    st, h, body = _http(host, port, path, cafile=cafile, insecure=True)
+    if st != 200:
+        return None
+    try:
+        v = json.loads(body)
+    except ValueError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def check_oidc(res, host, port, cafile):
+    try:
+        conf = _json_get(host, port, OIDC_PATH, cafile)
+    except Exception:
+        return
+    if conf is None:
+        return  # no OIDC provider here: not a finding
+    analyze_oidc(res, conf)
+    uri = conf.get("jwks_uri")
+    if not isinstance(uri, str):
+        return
+    u = urllib.parse.urlsplit(uri)
+    if u.scheme != "https" or (u.hostname or "").lower() != host.lower() or (u.port or 443) != port:
+        res.add("oidc.jwks", INFO, f"jwks_uri {uri} is on another origin; not fetched (only the target is contacted)",
+                "Audit that host separately if it is in scope.")
+        return
+    try:
+        jwks = _json_get(host, port, (u.path or "/") + (f"?{u.query}" if u.query else ""), cafile)
+    except Exception as e:
+        res.add("oidc.jwks", INCONCLUSIVE, f"Could not fetch jwks_uri {uri}: {e}")
+        return
+    if jwks is None:
+        res.add("oidc.jwks", INCONCLUSIVE, f"jwks_uri {uri} did not return a JSON object")
+    else:
+        analyze_jwks(res, jwks, uri)
+
+
 def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     p = profile or BASELINE
     try:
@@ -957,15 +1245,21 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
         else:
             res.add(f"cookie.{name}", PASS, "Secure and HttpOnly set")
     check_header_hygiene(res, headers, body)
+    page_url = f"https://{f'[{host}]' if ':' in host else host}:{port}/"
+    check_credentials(res, page_url, headers, body)
+    page_urls = parse_page(body).urls if body and _is_html(headers) else []
+    check_jwts(res, headers, body, page_urls, p.now)
+    check_oidc(res, host, port, cafile)
 
     if http_port == 0:
         return
     try:
-        st, h, _ = _http(host, http_port, tls=False)
+        st, h, plain_body = _http(host, http_port, tls=False)
     except Exception:
         res.add("http.redirect", PASS, f"Plain HTTP port {http_port} not reachable")
         return
     loc = h.get("Location", "")
+    check_credentials(res, f"http://{f'[{host}]' if ':' in host else host}:{http_port}/", h, plain_body, over_http=True)
     if st in (301, 302, 307, 308) and loc.lower().startswith("https://"):
         res.add("http.redirect", PASS, f"HTTP redirects to HTTPS ({st})")
     else:
