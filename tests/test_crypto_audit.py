@@ -904,3 +904,71 @@ def test_exit_code_edge_cases():
     r.add("s", ca.SKIP, "")
     r.add("i", ca.INFO, "")
     assert r.worst == ca.INFO and ca.exit_code([r], "warn") == 0
+
+
+# ---------------- F1: Finding refs/mode + Set-Cookie parser ----------------
+def test_finding_defaults_are_passive_with_no_refs():
+    r = ca.TargetResult("site", "x")
+    r.add("c", ca.PASS, "d")
+    f = r.findings[0]
+    assert f.refs == [] and f.mode == ca.PASSIVE
+
+
+def test_finding_refs_are_copied_not_shared():
+    refs = ["CWE-614"]
+    r = ca.TargetResult("site", "x")
+    r.add("a", ca.FAIL, "d", refs=refs, mode=ca.LIGHT_ACTIVE)
+    r.add("b", ca.FAIL, "d")
+    refs.append("mutated")
+    assert r.findings[0].refs == ["CWE-614"] and r.findings[0].mode == ca.LIGHT_ACTIVE
+    assert r.findings[1].refs == []
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("sid=abc; Secure; HttpOnly",
+     ("sid", "abc", {"secure": "", "httponly": ""})),
+    ("__Host-s=v; Path=/; SameSite=Lax; Domain=Example.COM; Max-Age=3600",
+     ("__Host-s", "v", {"path": "/", "samesite": "Lax", "domain": "Example.COM", "max-age": "3600"})),
+    # Expires contains a comma; SimpleCookie-style splitting must not break on it
+    ("id=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; secure",
+     ("id", "1", {"expires": "Wed, 21 Oct 2026 07:28:00 GMT", "secure": ""})),
+    # value containing '=' (base64 padding) stays intact
+    ("tok=YWJj==; HttpOnly", ("tok", "YWJj==", {"httponly": ""})),
+    # unknown attributes, odd spacing, empty segments, Partitioned flag
+    ("  a = b ;;  Partitioned ; X-Custom=1 ;", ("a", "b", {"partitioned": "", "x-custom": "1"})),
+    # first occurrence of a repeated attribute wins
+    ("d=1; SameSite=None; SameSite=Strict", ("d", "1", {"samesite": "None"})),
+    # nameless cookie (RFC 6265 5.2)
+    ("justvalue; Secure", ("", "justvalue", {"secure": ""})),
+])
+def test_parse_set_cookie(raw, expected):
+    assert ca.parse_set_cookie(raw) == expected
+
+
+def test_cookie_findings_carry_cwe_refs(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Set-Cookie: nosec=1; HttpOnly\n"
+                                        "Set-Cookie: nohttp=1; Secure\n"
+                                        "Set-Cookie: weird=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure; HttpOnly\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    by = {f.check: f for f in r.findings}
+    assert by["cookie.nosec"].refs == ["CWE-614"]
+    assert by["cookie.nohttp"].refs == ["CWE-1004"]
+    assert by["cookie.weird"].status == ca.PASS
+
+
+def test_refs_rendered_in_console_html_and_json(tmp_path, capsys):
+    r = ca.TargetResult("site", "x")
+    r.add("c", ca.FAIL, "d", "fix", refs=["CWE-<1>", "ASVS 3.4.1"])
+    r.add("p", ca.PASS, "ok", refs=["CWE-2"])
+    ca.print_console([r], color=False, verbose=True)
+    out = capsys.readouterr().out
+    assert "refs: CWE-<1>, ASVS 3.4.1" in out and "refs: CWE-2" not in out
+
+    p = tmp_path / "r.html"
+    ca.write_html([r], str(p))
+    assert "refs: CWE-&lt;1&gt;, ASVS 3.4.1" in p.read_text(encoding="utf-8")
+
+    data = json.loads(json.dumps([ca.asdict(r)]))
+    assert data[0]["findings"][0]["refs"] == ["CWE-<1>", "ASVS 3.4.1"]
+    assert data[0]["findings"][0]["mode"] == "passive"

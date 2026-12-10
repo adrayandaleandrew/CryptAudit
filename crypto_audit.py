@@ -38,12 +38,17 @@ SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, WARN: 2, FAIL: 3}
 TIMEOUT = 8.0
 
 
+PASSIVE, LIGHT_ACTIVE, INTRUSIVE = "passive", "light-active", "intrusive"
+
+
 @dataclass
 class Finding:
     check: str
     status: str
     detail: str
     fix: str = ""
+    refs: list[str] = field(default_factory=list)  # e.g. "CWE-614", "ASVS 3.4.1", "MASVS-NETWORK-1"
+    mode: str = PASSIVE  # how the evidence was gathered: passive | light-active | intrusive
 
 
 @dataclass
@@ -52,8 +57,8 @@ class TargetResult:
     target: str
     findings: list[Finding] = field(default_factory=list)
 
-    def add(self, check, status, detail, fix=""):
-        self.findings.append(Finding(check, status, detail, fix))
+    def add(self, check, status, detail, fix="", refs=(), mode=PASSIVE):
+        self.findings.append(Finding(check, status, detail, fix, list(refs), mode))
 
     @property
     def worst(self) -> str:
@@ -297,6 +302,29 @@ def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
         conn.close()
 
 
+def parse_set_cookie(raw: str) -> tuple[str, str, dict[str, str]]:
+    """Parse one Set-Cookie header value into (name, value, attrs).
+
+    Unlike http.cookies.SimpleCookie this keeps every attribute, including
+    unknown ones, and never drops the whole header on a parse error.
+    Attribute names are lowercased; flag attributes (Secure, HttpOnly,
+    Partitioned) map to "". Values keep their case. The first occurrence
+    of a repeated attribute wins (RFC 6265 says the last does, but
+    browsers disagree and a duplicate is itself worth flagging later).
+    """
+    pair, *parts = raw.split(";")
+    name, sep, value = pair.partition("=")
+    if not sep:  # "Set-Cookie: foo" = empty name, value "foo" (RFC 6265 5.2)
+        name, value = "", name
+    attrs: dict[str, str] = {}
+    for part in parts:
+        k, _, v = part.partition("=")
+        k = k.strip().lower()
+        if k:
+            attrs.setdefault(k, v.strip())
+    return name.strip(), value.strip(), attrs
+
+
 def check_http(res, host, port, http_port, cafile, insecure):
     try:
         status, headers = _http(host, port, cafile=cafile, insecure=True)
@@ -316,14 +344,14 @@ def check_http(res, host, port, http_port, cafile, insecure):
             res.add("http.hsts", PASS, f"HSTS: {hsts}")
 
     for raw in headers.get_all("Set-Cookie") or []:
-        name = raw.split("=", 1)[0].strip()
-        attrs = [a.strip().lower() for a in raw.split(";")[1:]]
+        name, _value, attrs = parse_set_cookie(raw)
         missing = [f for f in ("secure", "httponly") if f not in attrs]
         if "secure" in missing:
-            res.add(f"cookie.{name}", FAIL, "Cookie missing Secure flag", "Set the Secure attribute.")
+            res.add(f"cookie.{name}", FAIL, "Cookie missing Secure flag", "Set the Secure attribute.",
+                    refs=["CWE-614"])
         elif missing:
             res.add(f"cookie.{name}", WARN, "Cookie missing HttpOnly flag",
-                    "Set HttpOnly unless JavaScript must read it.")
+                    "Set HttpOnly unless JavaScript must read it.", refs=["CWE-1004"])
         else:
             res.add(f"cookie.{name}", PASS, "Secure and HttpOnly set")
 
@@ -602,8 +630,14 @@ def print_console(results, color=True, verbose=False):
             print(f"  {c}{f.status:4}{e}  {f.check}: {f.detail}")
             if f.fix and f.status in (WARN, FAIL, INFO):
                 print(f"        fix: {f.fix}")
+            if f.refs and f.status in (WARN, FAIL, INFO):
+                print(f"        refs: {', '.join(f.refs)}")
         counts = {s: sum(f.status == s for f in r.findings) for s in (FAIL, WARN, INFO, PASS)}
         print("  summary: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+
+
+def refs_html(f: Finding) -> str:
+    return f"<br><small>refs: {html.escape(', '.join(f.refs))}</small>" if f.refs else ""
 
 
 def write_html(results, path):
@@ -612,7 +646,7 @@ def write_html(results, path):
         rows.append(f"<h2>[{r.kind}] {html.escape(r.target)}</h2><table><tr><th>Status</th><th>Check</th><th>Detail</th><th>Fix</th></tr>")
         for f in r.findings:
             rows.append(f"<tr class='{f.status}'><td>{f.status}</td><td>{html.escape(f.check)}</td>"
-                        f"<td>{html.escape(f.detail)}</td><td>{html.escape(f.fix)}</td></tr>")
+                        f"<td>{html.escape(f.detail)}</td><td>{html.escape(f.fix)}{refs_html(f)}</td></tr>")
         rows.append("</table>")
     css = ("body{font-family:system-ui,sans-serif;margin:2em}table{border-collapse:collapse;width:100%}"
            "td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}"
