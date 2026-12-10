@@ -525,7 +525,7 @@ def test_http_fetch_failure(monkeypatch):
     _fake_http(monkeypatch, https=OSError("reset"))
     r = ca.TargetResult("site", "x")
     ca.check_http(r, "h", 443, 80, None, False)
-    assert statuses(r) == {"http.fetch": ca.WARN}
+    assert statuses(r) == {"http.fetch": ca.INCONCLUSIVE}
 
 
 # ---------------- certificate key / signature types ----------------
@@ -972,3 +972,81 @@ def test_refs_rendered_in_console_html_and_json(tmp_path, capsys):
     data = json.loads(json.dumps([ca.asdict(r)]))
     assert data[0]["findings"][0]["refs"] == ["CWE-<1>", "ASVS 3.4.1"]
     assert data[0]["findings"][0]["mode"] == "passive"
+
+
+# ---------------- X4: secret redaction ----------------
+@pytest.mark.parametrize("secret", ["AKIAIOSFODNN7EXAMPLE", b"AKIAIOSFODNN7EXAMPLE",
+                                    "sk_live_" + "a1B2" * 10, "short", "", "pässwörd-ünïcode-1234"])
+def test_redact_never_contains_full_secret(secret):
+    out = ca.redact(secret)
+    text = secret.decode() if isinstance(secret, bytes) else secret
+    if len(text) >= 4:
+        assert text not in out
+    assert "sha256:" in out and f"len {len(text.encode('utf-8').decode('latin-1'))}" in out
+
+
+def test_redact_shape_and_fingerprint_stable():
+    out = ca.redact("AKIAIOSFODNN7EXAMPLE")
+    assert out.startswith("AKIA…MPLE (len 20, sha256:")
+    assert ca.redact(b"AKIAIOSFODNN7EXAMPLE") == out  # str and bytes agree
+    assert ca.redact("AKIAIOSFODNN7EXAMPLF") != out  # one char changes fingerprint
+
+
+def test_redact_short_values_reveal_at_most_a_quarter():
+    assert ca.redact("abc").startswith("… (len 3")  # nothing shown
+    assert ca.redact("abcdefgh").startswith("ab…gh (len 8")  # 2 of 8 each side
+    assert ca.redact("x" * 100, keep=4).startswith("xxxx…xxxx (len 100")
+
+
+def test_scan_redacts_aws_keys_in_every_output(tmp_path, capsys):
+    key = b"AKIAIOSFODNN7EXAMPLE"
+    findings = ca.scan_bytes({"classes.dex": make_dex([key, b"AES/ECB/PKCS5Padding"])})
+    by = {f.check: f for f in findings}
+    assert key.decode() not in by["code.aws_key"].detail
+    assert "AKIA…MPLE" in by["code.aws_key"].detail
+    assert "AES/ECB/PKCS5Padding" in by["code.ecb"].detail  # non-secret rules unchanged
+
+    r = ca.TargetResult("apk", "x.apk")
+    r.findings.extend(findings)
+    ca.print_console([r], color=False, verbose=True)
+    p = tmp_path / "r.html"
+    ca.write_html([r], str(p))
+    blob = capsys.readouterr().out + p.read_text(encoding="utf-8") + json.dumps(ca.asdict(r))
+    assert key.decode() not in blob
+
+
+# ---------------- X5: inconclusive status ----------------
+def test_inconclusive_never_fails_a_run_and_outranks_pass():
+    r = ca.TargetResult("site", "x")
+    r.add("ok", ca.PASS, "fine")
+    r.add("net", ca.INCONCLUSIVE, "timed out")
+    assert r.worst == ca.INCONCLUSIVE
+    assert ca.exit_code([r], "fail") == 0 and ca.exit_code([r], "warn") == 0
+
+
+def test_inconclusive_shown_in_console_and_html(tmp_path, capsys):
+    r = ca.TargetResult("site", "x")
+    r.add("net", ca.INCONCLUSIVE, "timed out", "retry later")
+    ca.print_console([r], color=False)
+    out = capsys.readouterr().out
+    assert "INCONCLUSIVE  net: timed out" in out and "fix: retry later" in out
+    assert out.rstrip().endswith("INCONCLUSIVE=1")
+    p = tmp_path / "r.html"
+    ca.write_html([r], str(p))
+    assert "<tr class='INCONCLUSIVE'>" in p.read_text(encoding="utf-8")
+
+
+def test_summary_omits_inconclusive_when_zero(capsys):
+    r = ca.TargetResult("site", "x")
+    r.add("ok", ca.PASS, "fine")
+    ca.print_console([r], color=False)
+    assert "INCONCLUSIVE" not in capsys.readouterr().out
+
+
+def test_ipa_corrupt_plist_is_inconclusive_not_a_crash(tmp_path):
+    p = tmp_path / "bad.ipa"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("Payload/Demo.app/Info.plist", b"\x00not a plist")
+        z.writestr("Payload/Demo.app/Demo", b"")
+    s = statuses(ca.audit_ipa(str(p)))
+    assert s["ipa.plist"] == ca.INCONCLUSIVE and "code.scan" in s
