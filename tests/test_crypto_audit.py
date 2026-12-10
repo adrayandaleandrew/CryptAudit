@@ -3157,3 +3157,141 @@ def test_cert_facts_recorded():
     f = r.facts
     assert f["cert_alg"] == "ecdsa" and f["cert_curve"] == "secp256r1" and f["cert_sigalg"] == "ecdsa-with-SHA256"
     assert f["cert_lifetime_days"] == 31 and len(f["cert_sha256"]) == 64
+
+
+# ---------------- X3: CBOM (CycloneDX 1.6) ----------------
+# Constraints copied from bom-1.6.schema.json (CycloneDX/specification, tag 1.6): every crypto object has
+# additionalProperties false, so unknown keys would make the BOM invalid.
+CDX = {
+    "top": {"$schema", "bomFormat", "specVersion", "serialNumber", "version", "metadata", "components", "services",
+            "externalReferences", "dependencies", "compositions", "vulnerabilities", "annotations", "formulation",
+            "declarations", "definitions", "properties", "signature"},
+    "cryptoProperties": {"assetType", "algorithmProperties", "certificateProperties",
+                         "relatedCryptoMaterialProperties", "protocolProperties", "oid"},
+    "algorithmProperties": {"primitive", "parameterSetIdentifier", "curve", "executionEnvironment",
+                            "implementationPlatform", "certificationLevel", "mode", "padding", "cryptoFunctions",
+                            "classicalSecurityLevel", "nistQuantumSecurityLevel"},
+    "certificateProperties": {"subjectName", "issuerName", "notValidBefore", "notValidAfter", "signatureAlgorithmRef",
+                              "subjectPublicKeyRef", "certificateFormat", "certificateExtension"},
+    "protocolProperties": {"type", "version", "cipherSuites", "ikev2TransformTypes", "cryptoRefArray"},
+    "cipherSuite": {"name", "algorithms", "identifiers"},
+    "dependency": {"ref", "dependsOn", "provides"},
+    "assetType": {"algorithm", "certificate", "protocol", "related-crypto-material"},
+    "primitive": {"drbg", "mac", "block-cipher", "stream-cipher", "signature", "hash", "pke", "xof", "kdf",
+                  "key-agree", "kem", "ae", "combiner", "other", "unknown"},
+    "mode": {"cbc", "ecb", "ccm", "gcm", "cfb", "ofb", "ctr", "other", "unknown"},
+    "cryptoFunctions": {"generate", "keygen", "encrypt", "decrypt", "digest", "tag", "keyderive", "sign", "verify",
+                        "encapsulate", "decapsulate", "other", "unknown"},
+    "executionEnvironment": {"software-plain-ram", "software-encrypted-ram", "software-tee", "hardware", "other",
+                             "unknown"},
+    "implementationPlatform": {"generic", "x86_32", "x86_64", "armv7-a", "armv7-m", "armv8-a", "armv8-m", "armv9-a",
+                               "armv9-m", "s390x", "ppc64", "ppc64le", "other", "unknown"},
+    "protocolType": {"tls", "ssh", "ipsec", "ike", "sstp", "wpa", "other", "unknown"},
+}
+
+
+def validate_cbom(bom):
+    assert set(bom) <= CDX["top"] and bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6"
+    assert re.fullmatch(r"urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", bom["serialNumber"])
+    assert set(bom["metadata"]["tools"]) <= {"components", "services"}   # 1.6 object form, not the legacy array
+    refs = [c["bom-ref"] for c in bom["components"]] + [s["bom-ref"] for s in bom["services"]]
+    assert len(refs) == len(set(refs)), "bom-refs must be unique"
+    refs = set(refs)
+    for c in bom["components"]:
+        assert c["type"] == "cryptographic-asset" and c["name"]
+        cp = c["cryptoProperties"]
+        assert set(cp) <= CDX["cryptoProperties"] and cp["assetType"] in CDX["assetType"]
+        for p in c.get("properties", []):
+            assert set(p) <= {"name", "value"} and isinstance(p["value"], str)
+        if "algorithmProperties" in cp:
+            ap = cp["algorithmProperties"]
+            assert set(ap) <= CDX["algorithmProperties"] and ap["primitive"] in CDX["primitive"]
+            assert ap.get("mode", "cbc") in CDX["mode"] and set(ap["cryptoFunctions"]) <= CDX["cryptoFunctions"]
+            assert ap["executionEnvironment"] in CDX["executionEnvironment"]
+            assert ap["implementationPlatform"] in CDX["implementationPlatform"]
+            assert isinstance(ap.get("classicalSecurityLevel", 0), int) and ap.get("classicalSecurityLevel", 0) >= 0
+            assert 0 <= ap.get("nistQuantumSecurityLevel", 0) <= 6
+        if "protocolProperties" in cp:
+            pp = cp["protocolProperties"]
+            assert set(pp) <= CDX["protocolProperties"] and pp["type"] in CDX["protocolType"]
+            for cs in pp.get("cipherSuites", []):
+                assert set(cs) <= CDX["cipherSuite"] and set(cs["algorithms"]) <= refs
+            assert set(pp.get("cryptoRefArray", [])) <= refs
+        if "certificateProperties" in cp:
+            cert = cp["certificateProperties"]
+            assert set(cert) <= CDX["certificateProperties"]
+            assert {cert["signatureAlgorithmRef"], cert["subjectPublicKeyRef"]} <= refs
+            for k in ("notValidBefore", "notValidAfter"):
+                dt.datetime.fromisoformat(cert[k])
+    for s in bom["services"]:
+        assert set(s) <= {"bom-ref", "name", "endpoints"} and s["name"]
+    for d in bom["dependencies"]:
+        assert set(d) <= CDX["dependency"] and d["ref"] in refs and set(d["dependsOn"]) <= refs
+        assert len(d["dependsOn"]) == len(set(d["dependsOn"]))   # uniqueItems
+    json.dumps(bom)
+
+
+@pytest.mark.parametrize("name,algs", [
+    ("ECDHE-ECDSA-AES128-GCM-SHA256", ["ECDHE", "ECDSA", "AES-128-GCM", "SHA-256"]),
+    ("ECDHE-RSA-CHACHA20-POLY1305", ["ECDHE", "RSA", "ChaCha20-Poly1305", "SHA-256"]),
+    ("DHE-RSA-AES256-SHA256", ["DHE", "RSA", "AES-256-CBC", "HMAC-SHA256"]),
+    ("AES128-SHA", ["RSA key transport", "AES-128-CBC", "HMAC-SHA1"]),
+    ("DES-CBC3-SHA", ["RSA key transport", "3DES-CBC", "HMAC-SHA1"]),
+    ("RC4-MD5", ["RSA key transport", "RC4", "HMAC-MD5"]),
+    ("AES256-GCM-SHA384", ["RSA key transport", "AES-256-GCM", "SHA-384"]),
+    ("TLS_AES_256_GCM_SHA384", ["AES-256-GCM", "SHA-384"]),
+    ("TLS_CHACHA20_POLY1305_SHA256", ["ChaCha20-Poly1305", "SHA-256"]),
+])
+def test_suite_algorithms(name, algs):
+    assert ca.suite_algorithms(name) == algs
+
+
+def site_result_with_facts():
+    r = ca.TargetResult("site", "example.test:443")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 30), now=NOW)
+    r.facts.update(tls_versions=["TLSv1.2", "TLSv1.3"],
+                   tls12_ciphers=["ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES128-SHA", "DES-CBC3-SHA"],
+                   tls13_suites=["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"],
+                   groups=["x25519", "secp256r1", "X25519MLKEM768"])
+    r.add("tls.TLSv1.2", ca.PASS, "")
+    r.add("tls.SSLv3", ca.FAIL, "")
+    return r
+
+
+def test_cbom_structure_and_content():
+    bom = ca.build_cbom([site_result_with_facts(), ca.TargetResult("apk", "x.apk")])
+    validate_cbom(bom)
+    comps = {c["bom-ref"]: c for c in bom["components"]}
+    t = "example.test:443"
+    assert {f"{t}/protocol/TLSv1.2", f"{t}/protocol/TLSv1.3", f"{t}/protocol/SSLv3"} <= set(comps)
+    status = lambda ref: comps[ref]["properties"][0]["value"]
+    assert status(f"{t}/protocol/SSLv3") == ca.FAIL
+    assert status(f"{t}/algorithm/3DES-CBC") == ca.FAIL and status(f"{t}/algorithm/AES-128-GCM") == ca.PASS
+    # an algorithm's status is its own, not the worst suite it appears in (HMAC-SHA1 is also in the 3DES suite)
+    assert status(f"{t}/algorithm/HMAC-SHA1") == ca.PASS and status(f"{t}/algorithm/AES-128-CBC") == ca.WARN
+    assert status(f"{t}/algorithm/RSA key transport") == ca.WARN
+    pq = comps[f"{t}/algorithm/X25519MLKEM768"]["cryptoProperties"]["algorithmProperties"]
+    assert pq["primitive"] == "kem" and pq["nistQuantumSecurityLevel"] == 3
+    assert comps[f"{t}/algorithm/x25519"]["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"] == 0
+    tls12 = comps[f"{t}/protocol/TLSv1.2"]["cryptoProperties"]["protocolProperties"]
+    assert tls12["version"] == "1.2" and tls12["cipherSuites"][0]["identifiers"] == ["0xC0", "0x2B"]
+    tls13 = comps[f"{t}/protocol/TLSv1.3"]["cryptoProperties"]["protocolProperties"]
+    assert f"{t}/algorithm/X25519MLKEM768" in tls13["cryptoRefArray"]
+    cert = next(c for c in bom["components"] if c["cryptoProperties"]["assetType"] == "certificate")
+    cp = cert["cryptoProperties"]["certificateProperties"]
+    assert cp["signatureAlgorithmRef"] == f"{t}/algorithm/ecdsa-with-SHA256"
+    assert cp["subjectPublicKeyRef"] == f"{t}/algorithm/ECDSA-secp256r1"
+    svc = next(d for d in bom["dependencies"] if d["ref"] == f"{t}/service")
+    assert cert["bom-ref"] in svc["dependsOn"] and f"{t}/protocol/TLSv1.3" in svc["dependsOn"]
+    assert bom["services"] == [{"bom-ref": f"{t}/service", "name": t, "endpoints": [f"https://{t}"]}]
+
+
+def test_cbom_empty_and_cli(strong_server, tmp_path):
+    validate_cbom(ca.build_cbom([]))
+    out = tmp_path / "cbom.json"
+    ca.main(["--site", f"{HOST}:{strong_server.port}", "--insecure", "--http-port", "0", "--cbom", str(out),
+             "--no-color"])
+    bom = json.loads(out.read_text(encoding="utf-8"))
+    validate_cbom(bom)
+    names = {c["name"] for c in bom["components"]}
+    assert {"TLSv1.2", "TLSv1.3", "AES-128-GCM", "ECDHE", "x25519"} <= names

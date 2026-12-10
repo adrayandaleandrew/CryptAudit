@@ -53,7 +53,8 @@ ipa  builds/MyApp.ipa
 | `--openssl BIN` | OpenSSL 3.5+ binary for the hybrid ML-KEM check. |
 | `--profile NAME` | Grading baseline for site checks: `baseline` (default), `mozilla-intermediate`, `mozilla-modern`, `nist`. See [Profiles](#profiles). |
 | `--as-of YYYY-MM-DD` | Evaluate certificate dates and dated rules at this date, e.g. to preview NIST IR 8547 deadlines. |
-| `--json FILE` / `--html FILE` | Also write a JSON / HTML report. |
+| `--json FILE` / `--html FILE` | Also write a JSON / HTML report. The JSON includes each site's measured `facts` (protocols, cipher and group lists, key sizes). |
+| `--cbom FILE` | Also write a CycloneDX 1.6 CBOM (cryptographic bill of materials) of the sites: each protocol, cipher suite algorithm, key exchange group and certificate as a `cryptographic-asset`, with quantum security level (0 for classical, 3 for ML-KEM-768) and the audit status in `properties`; linked service → protocol → algorithms. Useful as a cryptographic inventory (PCI DSS 12.3.3). |
 | `--fail-on {fail,warn,none}` | Exit-code threshold (default `fail`). |
 | `--no-color` | Disable colored output (colors are also off when not on a TTY). |
 | `-v`, `--verbose` | Also show PASS and SKIP findings. |

@@ -33,6 +33,7 @@ import warnings
 import zipfile
 import zlib
 import urllib.parse
+import uuid
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
@@ -49,6 +50,7 @@ PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
 # SKIP, by contrast, means the check was not attempted (local tool missing).
 INCONCLUSIVE = "INCONCLUSIVE"
 SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 2, WARN: 3, FAIL: 4}  # INCONCLUSIVE > INFO: "unknown" outranks a note
+TOOL_VERSION = "1.0"
 TIMEOUT = 8.0
 MAX_BODY = 1024 * 1024  # bytes of an HTTP response body to read / decompress
 
@@ -1514,7 +1516,7 @@ def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
         conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
     try:
         # Accept-Encoding: gzip lets the BREACH check see whether the server compresses.
-        conn.request("GET", path, headers={"User-Agent": "crypto-audit/1.0", "Accept-Encoding": "gzip"})
+        conn.request("GET", path, headers={"User-Agent": f"crypto-audit/{TOOL_VERSION}", "Accept-Encoding": "gzip"})
         r = conn.getresponse()
         body = r.read(MAX_BODY)
         if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
@@ -3089,6 +3091,200 @@ def refs_html(f: Finding) -> str:
     return f"<br><small>refs: {html.escape(', '.join(f.refs))}</small>" if f.refs else ""
 
 
+# --------------------------------------------------------------------------
+# X3 CBOM export (CycloneDX 1.6 cryptographic-asset components)
+# --------------------------------------------------------------------------
+# name: (primitive, mode, parameterSetIdentifier, classicalSecurityLevel, nistQuantumSecurityLevel, cryptoFunctions)
+# Quantum levels: classical public-key = 0; AES-128 = 1, AES-256 = 5 (NIST PQ categories); SHA-256 = 2,
+# SHA-384 = 4; ML-KEM-512/768/1024 = 1/3/5; hybrids take their ML-KEM level. Broken algorithms get 0.
+_ALG = {
+    "AES-128-GCM": ("ae", "gcm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-256-GCM": ("ae", "gcm", "256", 256, 5, ["encrypt", "decrypt"]),
+    "AES-128-CCM": ("ae", "ccm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-128-CCM-8": ("ae", "ccm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-128-CBC": ("block-cipher", "cbc", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-256-CBC": ("block-cipher", "cbc", "256", 256, 5, ["encrypt", "decrypt"]),
+    "ChaCha20-Poly1305": ("ae", None, "256", 256, 5, ["encrypt", "decrypt"]),
+    "3DES-CBC": ("block-cipher", "cbc", "168", 112, 0, ["encrypt", "decrypt"]),
+    "RC4": ("stream-cipher", None, "128", 0, 0, ["encrypt", "decrypt"]),
+    "HMAC-SHA1": ("mac", None, None, 128, 0, ["tag"]),
+    "HMAC-MD5": ("mac", None, None, 0, 0, ["tag"]),
+    "HMAC-SHA256": ("mac", None, None, 256, 2, ["tag"]),
+    "HMAC-SHA384": ("mac", None, None, 384, 4, ["tag"]),
+    "SHA-256": ("hash", None, "256", 128, 2, ["digest", "keyderive"]),
+    "SHA-384": ("hash", None, "384", 192, 4, ["digest", "keyderive"]),
+    "ECDHE": ("key-agree", None, None, None, 0, ["keygen"]),
+    "DHE": ("key-agree", None, None, None, 0, ["keygen"]),
+    "RSA key transport": ("pke", None, None, None, 0, ["encapsulate", "decapsulate"]),
+    "ECDSA": ("signature", None, None, None, 0, ["sign", "verify"]),
+    "RSA": ("signature", None, None, None, 0, ["sign", "verify"]),
+    "x25519": ("key-agree", None, None, 128, 0, ["keygen"]),
+    "x448": ("key-agree", None, None, 224, 0, ["keygen"]),
+    "secp256r1": ("key-agree", None, None, 128, 0, ["keygen"]),
+    "secp384r1": ("key-agree", None, None, 192, 0, ["keygen"]),
+    "secp521r1": ("key-agree", None, None, 256, 0, ["keygen"]),
+    "ffdhe2048": ("key-agree", None, "2048", 103, 0, ["keygen"]),
+    "ffdhe3072": ("key-agree", None, "3072", 125, 0, ["keygen"]),
+    "ffdhe4096": ("key-agree", None, "4096", 150, 0, ["keygen"]),
+    "ffdhe6144": ("key-agree", None, "6144", 175, 0, ["keygen"]),
+    "ffdhe8192": ("key-agree", None, "8192", 192, 0, ["keygen"]),
+    "MLKEM512": ("kem", None, "512", 128, 1, ["encapsulate", "decapsulate"]),
+    "MLKEM768": ("kem", None, "768", 192, 3, ["encapsulate", "decapsulate"]),
+    "MLKEM1024": ("kem", None, "1024", 256, 5, ["encapsulate", "decapsulate"]),
+    "X25519MLKEM768": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+    "SecP256r1MLKEM768": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+    "SecP384r1MLKEM1024": ("kem", None, "1024", 192, 5, ["encapsulate", "decapsulate"]),
+    "X25519Kyber768Draft00": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+}
+# Status of the algorithm itself (not of the suites using it); names not in _ALG take their suite's status.
+_ALG_STATUS = {"3DES-CBC": FAIL, "RC4": FAIL, "HMAC-MD5": FAIL, "AES-128-CBC": WARN, "AES-256-CBC": WARN,
+               "RSA key transport": WARN, "AES-128-CCM-8": WARN, "X25519Kyber768Draft00": WARN}
+_CODE_BY_NAME = {v: k for k, v in {**CIPHER_NAMES, **TLS13_SUITE_NAMES}.items()}
+
+
+def suite_algorithms(name: str) -> list[str]:
+    """Algorithms making up a TLS suite (OpenSSL TLS 1.2 name or IANA TLS 1.3 name)."""
+    if name.startswith("TLS_"):
+        bulk = {"TLS_AES_128_GCM_SHA256": "AES-128-GCM", "TLS_AES_256_GCM_SHA384": "AES-256-GCM",
+                "TLS_CHACHA20_POLY1305_SHA256": "ChaCha20-Poly1305", "TLS_AES_128_CCM_SHA256": "AES-128-CCM",
+                "TLS_AES_128_CCM_8_SHA256": "AES-128-CCM-8"}.get(name, name)
+        return [bulk, "SHA-384" if name.endswith("SHA384") else "SHA-256"]
+    out = []
+    if name.startswith("ECDHE-"):
+        out.append("ECDHE")
+    elif name.startswith(("DHE-", "EDH-")):
+        out.append("DHE")
+    elif not re.match(r"^(?:ADH|AECDH|PSK|SRP|DH|ECDH)-", name):
+        out.append("RSA key transport")
+    if "-ECDSA-" in name:
+        out.append("ECDSA")
+    elif re.match(r"^(?:ECDHE|DHE|EDH)-RSA-", name):
+        out.append("RSA")
+    m = re.search(r"AES(128|256)?-GCM", name)
+    aead = bool(m) or "CHACHA20" in name
+    if m:
+        out.append(f"AES-{m.group(1) or '128'}-GCM")
+    elif "CHACHA20" in name:
+        out.append("ChaCha20-Poly1305")
+    elif (m := re.search(r"AES(128|256)", name)):
+        out.append(f"AES-{m.group(1)}-CBC")
+    elif "DES-CBC3" in name:
+        out.append("3DES-CBC")
+    elif "RC4" in name:
+        out.append("RC4")
+    else:
+        out.append(re.sub(r"-(?:SHA\d*|MD5)$", "", name.split("-", 1)[-1]) or name)
+    tail = name.rsplit("-", 1)[-1]
+    if aead:
+        out.append("SHA-384" if tail == "SHA384" else "SHA-256")
+    else:
+        out.append({"SHA": "HMAC-SHA1", "MD5": "HMAC-MD5", "SHA256": "HMAC-SHA256",
+                    "SHA384": "HMAC-SHA384"}.get(tail, "HMAC-SHA1"))
+    return out
+
+
+def _alg_component(ref, name, status, extra_props=None):
+    prim, mode, param, classical, quantum, funcs = _ALG.get(name, ("unknown", None, None, None, None, ["unknown"]))
+    ap = {"primitive": prim, "executionEnvironment": "unknown", "implementationPlatform": "unknown",
+          "cryptoFunctions": funcs}
+    if mode:
+        ap["mode"] = mode
+    if param:
+        ap["parameterSetIdentifier"] = param
+    if classical is not None:
+        ap["classicalSecurityLevel"] = classical
+    if quantum is not None:
+        ap["nistQuantumSecurityLevel"] = quantum
+    ap.update(extra_props or {})
+    return {"type": "cryptographic-asset", "bom-ref": ref, "name": name,
+            "cryptoProperties": {"assetType": "algorithm", "algorithmProperties": ap},
+            "properties": [{"name": "crypto-audit:status", "value": status}]}
+
+
+def _worst(*statuses) -> str:
+    return max(statuses, key=SEVERITY_ORDER.get, default=PASS)
+
+
+def build_cbom(results, now: dt.datetime | None = None) -> dict:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    components, services, deps = [], [], []
+    for r in results:
+        if r.kind != "site" or not r.facts:
+            continue
+        f, t = r.facts, r.target
+        by = {x.check: x.status for x in r.findings}
+        algs: dict[str, dict] = {}
+
+        def alg(name, status=PASS, extra=None):
+            ref = f"{t}/algorithm/{name}"
+            if ref in algs:
+                p = algs[ref]["properties"][0]
+                p["value"] = _worst(p["value"], status)
+            else:
+                algs[ref] = _alg_component(ref, name, status, extra)
+            return ref
+
+        svc = f"{t}/service"
+        services.append({"bom-ref": svc, "name": t, "endpoints": [f"https://{t}"]})
+        svc_deps = []
+        group_refs = [alg(g, _ALG_STATUS.get(g, PASS)) for g in f.get("groups", [])]
+        versions = list(f.get("tls_versions", []))
+        versions += [v for v in ("SSLv2", "SSLv3") if by.get(f"tls.{v}") == FAIL]
+        for v in versions:
+            suites = (f.get("tls12_ciphers", []) if v == "TLSv1.2" else
+                      f.get("tls13_suites", []) if v == "TLSv1.3" else [])
+            cs, proto_algs = [], []
+            for name in suites:
+                st = PASS if name.startswith("TLS_") else classify_cipher(name)[0]
+                refs = [alg(a, _ALG_STATUS.get(a, PASS if a in _ALG else st)) for a in suite_algorithms(name)]
+                proto_algs += refs
+                item = {"name": name, "algorithms": refs}
+                code = _CODE_BY_NAME.get(name)
+                if code is not None:
+                    item["identifiers"] = [f"0x{code >> 8:02X}", f"0x{code & 0xFF:02X}"]
+                cs.append(item)
+            pref = f"{t}/protocol/{v}"
+            pp = {"type": "tls", "version": v.replace("TLSv", "").replace("SSLv", "")}
+            if cs:
+                pp["cipherSuites"] = cs
+            if v == "TLSv1.3" and group_refs:
+                pp["cryptoRefArray"] = group_refs
+                proto_algs += group_refs
+            components.append({"type": "cryptographic-asset", "bom-ref": pref, "name": v,
+                               "cryptoProperties": {"assetType": "protocol", "protocolProperties": pp},
+                               "properties": [{"name": "crypto-audit:status", "value": by.get(f"tls.{v}", PASS)}]})
+            deps.append({"ref": pref, "dependsOn": list(dict.fromkeys(proto_algs))})
+            svc_deps.append(pref)
+        if "cert_alg" in f:
+            key_name = {"rsa": f"RSA-{f['cert_bits']}", "ecdsa": f"ECDSA-{f.get('cert_curve', '')}",
+                        "eddsa": "EdDSA", "dsa": f"DSA-{f['cert_bits']}"}.get(f["cert_alg"], f["cert_alg"])
+            key_ref = alg(key_name, by.get("cert.key", PASS),
+                          {"primitive": "signature", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0}
+                          | ({"curve": f["cert_curve"]} if f.get("cert_curve") else {}))
+            sig_ref = alg(f.get("cert_sigalg", "unknown"), by.get("cert.sighash", PASS),
+                          {"primitive": "signature", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0})
+            cref = f"{t}/certificate/{f.get('cert_sha256', 'leaf')[:16]}"
+            cert_status = _worst(*(s for c, s in by.items() if c.startswith("cert.")))
+            components.append({"type": "cryptographic-asset", "bom-ref": cref, "name": f.get("cert_subject") or t,
+                               "cryptoProperties": {"assetType": "certificate", "certificateProperties": {
+                                   "subjectName": f.get("cert_subject", ""), "issuerName": f.get("cert_issuer", ""),
+                                   "notValidBefore": f.get("cert_not_before"),
+                                   "notValidAfter": f.get("cert_not_after"),
+                                   "signatureAlgorithmRef": sig_ref, "subjectPublicKeyRef": key_ref,
+                                   "certificateFormat": "X.509", "certificateExtension": "crt"}},
+                               "properties": [{"name": "crypto-audit:status", "value": cert_status},
+                                              {"name": "crypto-audit:sha256", "value": f.get("cert_sha256", "")}]})
+            deps.append({"ref": cref, "dependsOn": [key_ref, sig_ref]})
+            svc_deps.append(cref)
+        components += algs.values()
+        deps.append({"ref": svc, "dependsOn": svc_deps})
+    return {"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
+            "metadata": {"timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "tools": {"components": [{"type": "application", "name": "crypto_audit",
+                                                   "version": TOOL_VERSION}]}},
+            "components": components, "services": services, "dependencies": deps}
+
+
 def write_html(results, path):
     rows = []
     for r in results:
@@ -3140,6 +3336,7 @@ def main(argv=None):
     ap.add_argument("--openssl", default="openssl", help="OpenSSL 3.5+ binary for the ML-KEM check")
     ap.add_argument("--json", help="write JSON report")
     ap.add_argument("--html", help="write HTML report")
+    ap.add_argument("--cbom", metavar="FILE", help="write a CycloneDX 1.6 CBOM (cryptographic inventory) of the sites")
     ap.add_argument("--profile", default="baseline", choices=available_profiles(),
                     help="grading baseline for site checks (default: baseline)")
     ap.add_argument("--as-of", metavar="YYYY-MM-DD",
@@ -3175,6 +3372,9 @@ def main(argv=None):
             json.dump([{**asdict(r), "worst": r.worst} for r in results], fh, indent=2)
     if a.html:
         write_html(results, a.html)
+    if a.cbom:
+        with open(a.cbom, "w", encoding="utf-8") as fh:
+            json.dump(build_cbom(results), fh, indent=2)
     return exit_code(results, a.fail_on)
 
 

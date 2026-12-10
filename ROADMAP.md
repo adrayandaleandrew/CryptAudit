@@ -16,12 +16,12 @@ implemented **and** has tests, then update the progress table.
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
 | 1 | Free passive wins | none | 16 / 16 |
-| 2 | Raw TLS engine | none | 11 / 12 |
+| 2 | Raw TLS engine | none | 12 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **32 / 79** |
+| **Total** | | | **33 / 79** |
 
 ---
 
@@ -94,7 +94,8 @@ Makes every later check cheaper and safer to add.
   - All raw probes, no `openssl s_client`. TLS 1.3 suites via HRR (one suite per hello, empty key_share). SCSV: a TLS 1.1-max hello with 0x5600; a server with TLS 1.1 disabled refuses it anyway (PASS, reported as protocol_version). Preference: the full suite list in both orders.
 - [x] **T21** Mozilla / TLSRef profile compliance summary (uses X1) · passive · Pri Med–High
   - Mozilla profiles only (TLSRef not vendored). Checks record measured values in `TargetResult.facts` (also in the JSON report); the summary compares them with the vendored v6.0 configuration. Exceeding the allowlist (e.g. extra groups) is a deviation; OCSP stapling is listed as not evaluated.
-- [ ] **X3** CBOM export (CycloneDX 1.6 `cryptographic-asset`), `--cbom FILE`; PCI DSS 12.3.3 evidence · Pri Med–High
+- [x] **X3** CBOM export (CycloneDX 1.6 `cryptographic-asset`), `--cbom FILE`; PCI DSS 12.3.3 evidence · Pri Med–High
+  - Sites only (mobile findings are not inventories). Built from `TargetResult.facts`. Field names and enums checked against `bom-1.6.schema.json` (tag 1.6) on 2026-12-10; the test validates keys, enums and ref integrity against those constraints (no `jsonschema` dependency). Algorithm status is the algorithm's own (e.g. 3DES FAIL, CBC WARN), not the worst suite using it.
 
 ## Phase 3: DNS and email (`--dns` / `--email`, adds `dnspython`)
 
