@@ -19,6 +19,10 @@ import html.parser
 import base64
 import http.client
 import json
+import email
+import email.policy
+import email.utils
+import string
 import math
 import operator
 import os
@@ -118,6 +122,14 @@ REFS: dict[str, list[str]] = {
     "email.smtp":     ["CWE-319", "RFC 3207"],
     "email.dane":     ["RFC 7672"],
     "http.security_txt": ["RFC 9116"],
+    "exposure":       ["CWE-538"],
+    "token":          ["CWE-330"],
+    "token.ecb":      ["CWE-327"],
+    "reset":          ["CWE-640"],
+    "reset.password_in_email": ["CWE-257"],
+    "reset.password_sent": ["CWE-319"],
+    "reset.http_link": ["CWE-319"],
+    "reset.token":    ["CWE-640"],
     "http.mixed_content": ["CWE-319"],
     "http.sri":       ["CWE-829"],
     "http.cache_control": ["CWE-525"],
@@ -2398,8 +2410,248 @@ def parse_hostport(spec: str, default=443) -> tuple[str, int]:
     return spec, default
 
 
+# --------------------------------------------------------------------------
+# H9 well-known secret-bearing paths (light active: a fixed list of GETs, content-validated)
+# --------------------------------------------------------------------------
+def _env_file(b: bytes) -> bool:
+    return len(re.findall(rb"(?m)^[A-Z][A-Z0-9_]*=", b)) >= 2 and not b.lstrip().startswith(b"<")
+
+
+# (path, status, what it leaks, validator over the body). A 200 alone proves nothing: SPAs answer every path.
+EXPOSURE_PATHS = [
+    ("/.env", FAIL, "environment file (usually credentials)", _env_file),
+    ("/.git/HEAD", FAIL, "Git repository (source and history can be rebuilt)",
+     lambda b: re.match(rb"ref: refs/|[0-9a-f]{40}\s*$", b) is not None),
+    ("/.git/config", FAIL, "Git repository config", lambda b: b"[core]" in b),
+    ("/.svn/entries", WARN, "Subversion metadata", lambda b: re.match(rb"\d+\s*\n|<\?xml[^>]*>\s*<wc-entries", b) is not None),
+    ("/.DS_Store", WARN, "macOS folder index (lists file names)", lambda b: b[4:8] == b"Bud1"),
+    ("/.npmrc", FAIL, "npm config", lambda b: b"_authToken" in b or b"_auth=" in b),
+    ("/.aws/credentials", FAIL, "AWS credentials", lambda b: b"aws_access_key_id" in b.lower()),
+    ("/.htpasswd", FAIL, "password hash file",
+     lambda b: re.search(rb"(?m)^[^:\s<]+:(?:\$apr1\$|\$2[aby]\$|\{SHA\}|\$[156]\$)", b) is not None),
+    ("/wp-config.php.bak", FAIL, "WordPress config backup (database password)", lambda b: b"DB_PASSWORD" in b),
+    ("/config.php.bak", FAIL, "PHP config backup", lambda b: b"<?php" in b and re.search(rb"(?i)pass", b) is not None),
+    ("/server-status", WARN, "Apache server-status (live requests and client IPs)", lambda b: b"Apache Server Status" in b),
+    ("/phpinfo.php", WARN, "phpinfo() page (configuration and environment)",
+     lambda b: b"phpinfo()" in b and b"PHP Version" in b),
+]
+
+
+def check_exposure(res, host, port, cafile):
+    exposed = 0
+    for path, st, what, valid in EXPOSURE_PATHS:
+        try:
+            status, _, body = _http(host, port, path, cafile=cafile, insecure=True, max_bytes=65536)
+        except Exception:
+            continue
+        if status == 200 and body and valid(body):
+            exposed += 1
+            res.add(f"exposure{path}", st, f"{path} is publicly readable: {what} (content checked; not downloaded "
+                    "further)", "Block dot-files and backups at the web server and rotate anything they contained.")
+    if not exposed:
+        res.add("exposure", PASS, f"None of {len(EXPOSURE_PATHS)} well-known secret-bearing paths is exposed")
+
+
+# --------------------------------------------------------------------------
+# H5 session-token heuristics and H16 reset-email analysis (auditor-supplied input)
+# --------------------------------------------------------------------------
+_CHARSETS = [(set("0123456789"), 10), (set("0123456789abcdef"), 16), (set("0123456789ABCDEF"), 16),
+             (set(string.ascii_letters + string.digits), 62), (set(string.ascii_letters + string.digits + "-_="), 64),
+             (set(string.ascii_letters + string.digits + "+/="), 64)]
+
+
+def token_bytes(t: str) -> bytes:
+    """Best-effort decode (hex, then base64/base64url) for block and timestamp checks; else the raw text."""
+    if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", t):
+        return bytes.fromhex(t)
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", t) and len(t.rstrip("=")) % 4 != 1:
+        try:
+            return base64.urlsafe_b64decode(t.replace("+", "-").replace("/", "_") + "=" * (-len(t) % 4))
+        except ValueError:
+            pass
+    return t.encode()
+
+
+def token_bits(tokens: list[str]) -> tuple[float, int, int]:
+    """(entropy upper bound in bits, alphabet size, fixed positions) from the character set and positions."""
+    chars = set("".join(tokens))
+    alpha = next((n for cs, n in _CHARSETS if chars <= cs), max(len(chars), 2))
+    n = min(len(t) for t in tokens)
+    fixed = sum(1 for i in range(n) if len({t[i] for t in tokens}) == 1) if len(tokens) > 1 else 0
+    return (n - fixed) * math.log2(alpha), alpha, fixed
+
+
+def _epochs(b: bytes, text: str, now: dt.datetime) -> set:
+    """Offsets/forms where a Unix time within ~1 year of now appears."""
+    lo, hi = (now - dt.timedelta(days=366)).timestamp(), (now + dt.timedelta(days=30)).timestamp()
+    found = set()
+    for m in re.finditer(r"\d{10,}", text):      # every 10-digit window: the epoch may touch other digits
+        run = m.group(0)
+        for i in range(len(run) - 9):
+            if lo <= int(run[i:i + 10]) <= hi:
+                found.add(("dec", m.start() + i))
+    for i in range(0, max(len(b) - 3, 0)):
+        if lo <= int.from_bytes(b[i:i + 4], "big") <= hi:
+            found.add(("be32", i))
+    return found
+
+
+def analyze_tokens(res, tokens: list[str], users: list[str], now: dt.datetime, label="token"):
+    tokens = [t.strip() for t in tokens if t.strip()]
+    if not tokens:
+        res.add(label, SKIP, "No tokens given")
+        return
+    jwts = [t for t in tokens if JWS_RE.fullmatch(t) or JWE_RE.fullmatch(t)]
+    if jwts:
+        res.add(f"{label}.jwt", INFO, f"{len(jwts)} token(s) are JWTs: analysed by the JWT checks")
+        for t in jwts[:3]:
+            analyze_jwt(res, t, label, now)
+        tokens = [t for t in tokens if t not in jwts]
+        if not tokens:
+            return
+    bad = False
+    bits, alpha, fixed = token_bits(tokens)
+    basis = f"{min(map(len, tokens))} chars, alphabet {alpha}" + (f", {fixed} fixed positions" if fixed else "")
+    if bits < 64:
+        res.add(f"{label}.length", FAIL, f"At most {bits:.0f} bits of entropy ({basis}): guessable",
+                "Use at least 128 bits from a CSPRNG (e.g. secrets.token_urlsafe(32)).")
+        bad = True
+    elif bits < 128:
+        res.add(f"{label}.length", WARN, f"At most {bits:.0f} bits of entropy ({basis}); 128 recommended",
+                "Use at least 128 bits from a CSPRNG.")
+        bad = True
+    if len(set(tokens)) < len(tokens):
+        res.add(f"{label}.duplicate", FAIL, "The same token was issued more than once", "Generate tokens from a CSPRNG.")
+        bad = True
+    ints = []
+    for t in tokens:
+        try:
+            ints.append(int(t, 10) if t.isdigit() else int(t, 16))
+        except ValueError:
+            break
+    if len(ints) == len(tokens) >= 3 and all(0 < abs(b - a) < 2 ** 20 for a, b in zip(ints, ints[1:])):
+        res.add(f"{label}.sequential", FAIL, "Tokens are sequential numbers (consecutive samples differ by small "
+                "amounts)", "Use random tokens from a CSPRNG.")
+        bad = True
+    raws = [token_bytes(t) for t in tokens]
+    texts = [r.decode("latin-1") for r in raws]
+    common = set.intersection(*[_epochs(r, tok, now) for r, tok in zip(raws, tokens)])
+    # One sample: only a decimal epoch counts (a random 4-byte window hits the range ~1% of the time).
+    if common and (len(tokens) >= 2 or any(kind == "dec" for kind, _ in common)):
+        res.add(f"{label}.timestamp", WARN, "Tokens embed a current Unix timestamp (same position in every sample): "
+                "part of the token is predictable", "Use tokens that are entirely random.")
+        bad = True
+    for r in raws:
+        blocks = [r[i:i + 16] for i in range(0, len(r) - len(r) % 16, 16)]
+        if len(blocks) != len(set(blocks)):
+            res.add(f"{label}.ecb", FAIL, "Repeated 16-byte block inside a token: encrypted with ECB "
+                    "(or built from repeated data)", "Use opaque random tokens, or an AEAD such as AES-GCM.")
+            bad = True
+            break
+    for u in (u for u in users if len(u) >= 4):
+        forms = {u, u.lower()}
+        digests = {h(f.encode()).hexdigest() for f in forms for h in (hashlib.md5, hashlib.sha1, hashlib.sha256)}
+        raw_digests = {bytes.fromhex(d) for d in digests}
+        if any(d in t.lower() for d in digests for t in tokens) or any(d in r for d in raw_digests for r in raws):
+            res.add(f"{label}.user_derived", FAIL, f"A token contains a hash of the user value {u!r}: anyone who "
+                    "knows the user can compute it", "Use random tokens unrelated to user data.")
+            bad = True
+        elif any(f in t for f in forms for t in tokens + texts):
+            res.add(f"{label}.user_derived", WARN, f"Tokens contain the user value {u!r} in readable form",
+                    "Keep user data out of tokens.")
+            bad = True
+    def _readable(r: bytes) -> bool:
+        printable = sum(32 <= c < 127 for c in r) >= 0.9 * len(r) if r else False
+        t = r.decode("latin-1")
+        return printable and (t.lstrip()[:1] in ("{", "[") or
+                              re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}", t) is not None)
+    readable = [r.decode("latin-1") for r in raws if _readable(r)]
+    if readable:
+        res.add(f"{label}.readable", WARN, f"{len(readable)} token(s) decode to readable data "
+                f"({readable[0][:40]!r}...)", "Do not put data in tokens without encryption and integrity.")
+        bad = True
+    if not bad:
+        note = "" if len(tokens) >= 20 else f"; only {len(tokens)} sample(s), 20 recommended"
+        res.add(label, PASS, f"No obvious weakness in {len(tokens)} token(s): up to {bits:.0f} bits ({basis}){note}. "
+                "This does not prove they are random.")
+
+
+def audit_tokens(path: str, users: list[str], profile=None) -> "TargetResult":
+    p = profile or BASELINE
+    res = TargetResult("tokens", path)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tokens = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.startswith("#")]
+    except OSError as e:
+        res.add("token", INCONCLUSIVE, f"Cannot read {path}: {e}")
+        return res
+    analyze_tokens(res, tokens, users, p.now)
+    return res
+
+
+_RESET_TOKEN_PARAMS = re.compile(r"(?i)^(?:token|code|key|reset[_-]?token|t|k|hash|signature|sig)$")
+
+
+def analyze_reset_email(res, msg, password: str | None, now: dt.datetime):
+    parts = []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.get_content_maintype() == "text":
+            try:
+                parts.append(part.get_content())
+            except (LookupError, ValueError):
+                parts.append(part.get_payload(decode=True).decode("utf-8", "replace"))
+    text = "\n".join(parts)
+    plain = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    if password:
+        if password in text or password in plain:
+            res.add("reset.password_in_email", FAIL, "The email contains your current password: the site stores "
+                    "passwords reversibly (encrypted or plaintext), not hashed", "Store passwords with a slow hash "
+                    "(Argon2id, scrypt, bcrypt) and never email them.")
+        else:
+            res.add("reset.password_in_email", PASS, "The email does not contain your current password")
+    m = re.search(r"(?i)(?:your|new|temporary)\s+password\s*(?:is|:)\s*(\S+)", plain)
+    if m:
+        res.add("reset.password_sent", WARN, "The email sends a password in clear text "
+                f"({redact(m.group(1))})", "Send a single-use reset link instead of a password.")
+    links = sorted(set(re.findall(r"""https?://[^\s"'<>]+""", text)))
+    users = [a for _, a in email.utils.getaddresses(msg.get_all("To", []))]
+    candidates = [ln for ln in links if urllib.parse.parse_qs(urllib.parse.urlsplit(ln).query)
+                  or re.search(r"(?i)reset|token|password|recover", ln)]
+    for ln in candidates:
+        if ln.startswith("http://"):
+            res.add("reset.http_link", FAIL, f"Reset link uses plain http: {urllib.parse.urlsplit(ln).netloc}",
+                    "Use https links; the token travels in the URL.")
+            break
+    tokens = []
+    for ln in candidates:
+        u = urllib.parse.urlsplit(ln)
+        for k, vals in urllib.parse.parse_qs(u.query).items():
+            if _RESET_TOKEN_PARAMS.match(k):
+                tokens += [v for v in vals if len(v) >= 6]
+        seg = [x for x in u.path.split("/") if len(x) >= 16]
+        if not tokens and seg and re.search(r"(?i)reset|password|recover", u.path):
+            tokens.append(seg[-1])
+    if tokens:
+        analyze_tokens(res, tokens[:1], users, now, label="reset.token")
+    elif not candidates:
+        res.add("reset.link", INFO, "No reset link found in the email")
+
+
+def audit_reset_email(path: str, profile=None) -> "TargetResult":
+    p = profile or BASELINE
+    res = TargetResult("reset", path)
+    try:
+        with open(path, "rb") as fh:
+            msg = email.message_from_binary_file(fh, policy=email.policy.default)
+    except OSError as e:
+        res.add("reset", INCONCLUSIVE, f"Cannot read {path}: {e}")
+        return res
+    analyze_reset_email(res, msg, os.environ.get("CRYPTO_AUDIT_PASSWORD") or None, p.now)
+    return res
+
+
 def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None,
-               hsts_api=False):
+               exposure=True, hsts_api=False):
     p = profile or BASELINE
     host, port = parse_hostport(spec)
     res = TargetResult("site", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
@@ -2425,6 +2677,8 @@ def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_po
     groups = check_groups(res, host, port)
     check_pq(res, host, port, openssl_bin, profile=p, groups=groups)
     check_http(res, host, port, http_port, cafile, insecure, profile=p)
+    if exposure:
+        check_exposure(res, host, port, cafile)
     if hsts_api:
         check_hsts_preload_list(res, host, res.facts.get("hsts"))
     check_compliance(res, p)
@@ -4479,6 +4733,15 @@ def main(argv=None):
     ap.add_argument("--no-smtp", action="store_true", help="skip the MX STARTTLS connections (port 25)")
     ap.add_argument("--hsts-preload-api", action="store_true",
                     help="look up each site on hstspreload.org (sends the hostname to that third party)")
+    ap.add_argument("--no-exposure-probe", action="store_true",
+                    help="skip the requests for /.env, /.git/config and similar paths")
+    ap.add_argument("--session-tokens", action="append", default=[], metavar="FILE",
+                    help="analyse session tokens you collected (one per line, ~20 from separate logins)")
+    ap.add_argument("--token-user", action="append", default=[], metavar="VALUE",
+                    help="your username/email/ID, to detect tokens derived from it")
+    ap.add_argument("--reset-email", action="append", default=[], metavar="FILE.eml",
+                    help="analyse a password-reset email from your own account (set CRYPTO_AUDIT_PASSWORD "
+                         "to your current password to detect reversible storage)")
     ap.add_argument("--targets", help="file with lines: site host[:port] | apk path | ipa path")
     ap.add_argument("--cafile", help="CA bundle for internal CA")
     ap.add_argument("--insecure", action="store_true", help="treat cert verification failure as INFO (dev self-signed)")
@@ -4498,6 +4761,7 @@ def main(argv=None):
 
     targets = [("site", s) for s in a.site] + [("apk", p) for p in a.apk] + [("ipa", p) for p in a.ipa]
     targets += [("dns", d) for d in a.dns] + [("email", d) for d in a.email]
+    targets += [("tokens", f) for f in a.session_tokens] + [("reset", f) for f in a.reset_email]
     if a.targets:
         targets += parse_targets(a.targets)
     if not targets:
@@ -4511,9 +4775,14 @@ def main(argv=None):
     results = []
     for kind, t in targets:
         if kind == "site":
-            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile, a.hsts_preload_api))
+            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile,
+                                      not a.no_exposure_probe, a.hsts_preload_api))
         elif kind == "apk":
             results.append(audit_apk(t, profile))
+        elif kind == "tokens":
+            results.append(audit_tokens(t, a.token_user, profile))
+        elif kind == "reset":
+            results.append(audit_reset_email(t, profile))
         elif kind == "dns":
             results.append(audit_dns(t, profile))
         elif kind == "email":
