@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
 import http.client
 import json
@@ -34,7 +35,11 @@ from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, r
 warnings.filterwarnings("ignore", category=DeprecationWarning, message=r"ssl\.TLSVersion")
 
 PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
-SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, WARN: 2, FAIL: 3}
+# INCONCLUSIVE: the check ran but could not reach a verdict (network error,
+# blocked port, unparseable input). Never reported as PASS, never fails a run.
+# SKIP, by contrast, means the check was not attempted (local tool missing).
+INCONCLUSIVE = "INCONCLUSIVE"
+SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 1, WARN: 2, FAIL: 3}
 TIMEOUT = 8.0
 
 
@@ -63,6 +68,22 @@ class TargetResult:
     @property
     def worst(self) -> str:
         return max((f.status for f in self.findings), key=SEVERITY_ORDER.get, default=PASS)
+
+
+def redact(secret: str | bytes, keep: int = 4) -> str:
+    """Safe-to-share form of a secret: masked prefix/suffix + SHA-256 fingerprint.
+
+    Reports get shared, so no output may contain a full secret. At most a
+    quarter of the value is shown at each end (none for very short values).
+    The fingerprint lets readers match the same secret across reports and
+    against a rotated key's hash without revealing it.
+    """
+    raw = secret.encode("utf-8", "surrogateescape") if isinstance(secret, str) else bytes(secret)
+    text = raw.decode("latin-1")
+    fp = hashlib.sha256(raw).hexdigest()[:12]
+    k = min(keep, len(text) // 4)
+    shown = f"{text[:k]}…{text[-k:]}" if k else "…"
+    return f"{shown} (len {len(text)}, sha256:{fp})"
 
 
 # --------------------------------------------------------------------------
@@ -329,7 +350,8 @@ def check_http(res, host, port, http_port, cafile, insecure):
     try:
         status, headers = _http(host, port, cafile=cafile, insecure=True)
     except Exception as e:
-        res.add("http.fetch", WARN, f"HTTPS request failed: {e}")
+        res.add("http.fetch", INCONCLUSIVE, f"HTTPS request failed, HTTP headers and cookies not checked: {e}",
+                "Re-run when the site responds; check WAF/rate limits.")
         return
     hsts = headers.get("Strict-Transport-Security")
     if not hsts:
@@ -465,6 +487,10 @@ def extract_strings(data: bytes) -> bytes:
     return b"\n".join(s.replace(b"\n", b" ") for s in parts)
 
 
+# Rules whose match is itself a credential: samples are passed through redact().
+SECRET_RULES = {"aws_key"}
+
+
 def scan_bytes(blobs: dict[str, bytes]) -> list[Finding]:
     hits: dict[str, tuple[set, set]] = {}
     for fname, data in blobs.items():
@@ -474,7 +500,8 @@ def scan_bytes(blobs: dict[str, bytes]) -> list[Finding]:
                 files, samples = hits.setdefault(rid, (set(), set()))
                 files.add(fname)
                 if len(samples) < 5:
-                    samples.add(m.group(0)[:80].decode("latin-1"))
+                    hit = m.group(0)
+                    samples.add(redact(hit) if rid in SECRET_RULES else hit[:80].decode("latin-1"))
     out = []
     for rid, status, _, desc, fix in STRING_RULES:
         if rid in hits:
@@ -532,7 +559,8 @@ def audit_apk(path):
                 apk = APK(path)
                 nsc_attr = analyze_manifest(res, apk.get_android_manifest_xml(), apk.get_target_sdk_version())
             except Exception as e:
-                res.add("apk.manifest", WARN, f"Manifest parse failed: {e}")
+                res.add("apk.manifest", INCONCLUSIVE, f"Manifest parse failed, manifest checks not run: {e}",
+                        "Check the APK with a newer androguard, or inspect the manifest manually.")
         nsc_file = "res/xml/network_security_config.xml" in names
         if nsc_attr or nsc_file:
             res.add("apk.nsc", PASS, "Network Security Config present"
@@ -585,8 +613,13 @@ def audit_ipa(path):
             res.add("ipa.plist", FAIL, "No Payload/*.app/Info.plist found")
             return res
         app_dir = plists[0].rsplit("/", 1)[0]
-        info = plistlib.loads(z.read(plists[0]))
-        analyze_ats(res, info)
+        try:
+            info = plistlib.loads(z.read(plists[0]))
+        except Exception as e:  # plistlib raises several types on corrupt input
+            res.add("ipa.plist", INCONCLUSIVE, f"Info.plist unreadable, ATS checks not run: {e}")
+            info = {}
+        else:
+            analyze_ats(res, info)
         exe = info.get("CFBundleExecutable")
         exe_path = f"{app_dir}/{exe}" if exe else None
         blobs = _zip_blobs(z, lambda n: n.startswith(app_dir + "/") and (n == exe_path or n.endswith(SCAN_EXT)), res)
@@ -617,7 +650,8 @@ def analyze_ats(res, info: dict):
 # --------------------------------------------------------------------------
 # Reporting / CLI
 # --------------------------------------------------------------------------
-COLORS = {PASS: "\033[32m", INFO: "\033[36m", WARN: "\033[33m", FAIL: "\033[31m", SKIP: "\033[90m"}
+COLORS = {PASS: "\033[32m", INFO: "\033[36m", WARN: "\033[33m", FAIL: "\033[31m", SKIP: "\033[90m",
+          INCONCLUSIVE: "\033[35m"}
 
 
 def print_console(results, color=True, verbose=False):
@@ -628,12 +662,14 @@ def print_console(results, color=True, verbose=False):
                 continue
             c, e = (COLORS[f.status], "\033[0m") if color else ("", "")
             print(f"  {c}{f.status:4}{e}  {f.check}: {f.detail}")
-            if f.fix and f.status in (WARN, FAIL, INFO):
+            if f.fix and f.status in (WARN, FAIL, INFO, INCONCLUSIVE):
                 print(f"        fix: {f.fix}")
-            if f.refs and f.status in (WARN, FAIL, INFO):
+            if f.refs and f.status in (WARN, FAIL, INFO, INCONCLUSIVE):
                 print(f"        refs: {', '.join(f.refs)}")
         counts = {s: sum(f.status == s for f in r.findings) for s in (FAIL, WARN, INFO, PASS)}
-        print("  summary: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+        n_inc = sum(f.status == INCONCLUSIVE for f in r.findings)
+        print("  summary: " + ", ".join(f"{k}={v}" for k, v in counts.items())
+              + (f", INCONCLUSIVE={n_inc}" if n_inc else ""))
 
 
 def refs_html(f: Finding) -> str:
@@ -651,7 +687,8 @@ def write_html(results, path):
     css = ("body{font-family:system-ui,sans-serif;margin:2em}table{border-collapse:collapse;width:100%}"
            "td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}"
            ".FAIL td:first-child{background:#f8d0d0}.WARN td:first-child{background:#fbeec0}"
-           ".PASS td:first-child{background:#d4f0d4}.INFO td:first-child{background:#d6ecf6}")
+           ".PASS td:first-child{background:#d4f0d4}.INFO td:first-child{background:#d6ecf6}"
+           ".INCONCLUSIVE td:first-child{background:#e6dcf2}")
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Crypto audit</title><style>{css}</style>"
