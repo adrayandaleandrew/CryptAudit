@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import ssl
@@ -952,8 +953,8 @@ def test_cookie_findings_carry_cwe_refs(monkeypatch):
     r = ca.TargetResult("site", "x")
     ca.check_http(r, "h", 443, 0, None, False)
     by = {f.check: f for f in r.findings}
-    assert by["cookie.nosec"].refs == ["CWE-614"]
-    assert by["cookie.nohttp"].refs == ["CWE-1004"]
+    assert by["cookie.nosec"].refs == ["CWE-614", "WSTG-SESS-02"]
+    assert by["cookie.nohttp"].refs == ["CWE-1004", "WSTG-SESS-02"]
     assert by["cookie.weird"].status == ca.PASS
 
 
@@ -1050,3 +1051,242 @@ def test_ipa_corrupt_plist_is_inconclusive_not_a_crash(tmp_path):
         z.writestr("Payload/Demo.app/Demo", b"")
     s = statuses(ca.audit_ipa(str(p)))
     assert s["ipa.plist"] == ca.INCONCLUSIVE and "code.scan" in s
+
+
+# ---------------- X2: standards refs on every finding ----------------
+@pytest.mark.parametrize("check,must_have", [
+    ("tls.TLSv1.0", "ASVS 5.0 12.1.1"),
+    ("cipher.cbc", "ASVS 5.0 12.1.2"),
+    ("cert.key", "NIST IR 8547"),
+    ("cert.sighash", "CWE-328"),
+    ("http.hsts", "WSTG-CONF-07"),
+    ("cookie.my.dotted.name", "WSTG-SESS-02"),
+    ("ios.ats.tls.api.example.com", "MASVS-NETWORK-1"),  # dotted domain in id
+    ("code.private_key", "CWE-321"),
+    ("code.aws_key", "CWE-798"),
+])
+def test_refs_for_longest_prefix(check, must_have):
+    assert must_have in ca.refs_for(check)
+
+
+@pytest.mark.parametrize("check", ["connect", "http.fetch", "apk.open", "ipa.open", "code.scan", "code.scan_limit"])
+def test_operational_results_have_no_refs(check):
+    assert ca.refs_for(check) == []
+
+
+def test_refs_are_well_formed_and_unique():
+    rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
+                    r"|NIST IR 8547|MASVS-[A-Z]+-\d)$")
+    for key, refs in ca.REFS.items():
+        assert refs, key
+        assert len(refs) == len(set(refs)), key
+        for ref in refs:
+            assert rx.match(ref), (key, ref)
+
+
+def test_every_string_rule_has_refs():
+    for rid, *_ in ca.STRING_RULES:
+        assert ca.refs_for(f"code.{rid}"), rid
+
+
+def test_scan_findings_get_refs_without_going_through_add():
+    by = {f.check: f for f in ca.scan_bytes({"classes.dex": RISKY_DEX})}
+    assert "CWE-327" in by["code.ecb"].refs and "MASVS-CRYPTO-1" in by["code.ecb"].refs
+
+
+def test_explicit_refs_merge_first_without_duplicates():
+    f = ca.Finding("cert.key", ca.FAIL, "d", refs=["CWE-326", "X-EXTRA"])
+    assert f.refs[:2] == ["CWE-326", "X-EXTRA"] and f.refs.count("CWE-326") == 1
+    assert "NIST IR 8547" in f.refs
+
+
+# ---------------- X1: profiles and --as-of ----------------
+def test_profiles_available():
+    assert ca.available_profiles() == ["baseline", "mozilla-intermediate", "mozilla-modern", "nist"]
+
+
+def test_baseline_file_matches_builtin_defaults():
+    loaded = ca.load_profile("baseline")
+    for f in ("tls_versions", "tls12_ciphers", "cert_types", "rsa_min_bits", "hsts_min_age",
+              "max_cert_lifetime_days", "pq_missing", "rules", "as_of"):
+        assert getattr(loaded, f) == getattr(ca.BASELINE, f), f
+
+
+def test_mozilla_profiles_load_from_vendored_json():
+    inter = ca.load_profile("mozilla-intermediate")
+    assert inter.tls_versions == ("TLSv1.2", "TLSv1.3")
+    assert "ECDHE-RSA-AES128-GCM-SHA256" in inter.tls12_ciphers and len(inter.tls12_ciphers) == 6
+    assert inter.hsts_min_age == 63072000 and inter.max_cert_lifetime_days == 366
+    assert inter.rsa_min_bits == 2048 and inter.pq_missing == ca.WARN
+    modern = ca.load_profile("mozilla-modern")
+    assert modern.tls_versions == ("TLSv1.3",) and modern.tls12_ciphers == frozenset()
+    assert modern.cert_types == ("ecdsa",) and modern.max_cert_lifetime_days == 90
+    assert modern.rsa_min_bits == 2048  # Mozilla gives null; parent floor kept
+
+
+def test_unknown_profile_and_bad_rules_rejected(tmp_path):
+    with pytest.raises(ValueError, match="unknown profile"):
+        ca.load_profile("nope")
+    with pytest.raises(ValueError, match="unknown profile"):
+        ca.load_profile("_comment")
+    (tmp_path / "profiles.json").write_text(json.dumps({
+        "a": {"extends": "b"}, "b": {"extends": "a"},
+        "badstatus": {"rules": [{"id": "r", "check": "c", "status": "MAYBE", "detail": "d"}]},
+        "badop": {"rules": [{"id": "r", "check": "c", "status": "WARN", "detail": "d", "match": {"x": {"approx": 1}}}]},
+    }))
+    with pytest.raises(ValueError, match="loop"):
+        ca.load_profile("a", profile_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="bad status"):
+        ca.load_profile("badstatus", profile_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="operator"):
+        ca.load_profile("badop", profile_dir=str(tmp_path))
+
+
+@pytest.mark.parametrize("match,facts,ok", [
+    ({}, {}, True),
+    ({"alg": ["rsa", "ecdsa"]}, {"alg": "rsa"}, True),
+    ({"alg": ["rsa", "ecdsa"]}, {"alg": "dsa"}, False),
+    ({"hybrid": False}, {"hybrid": False}, True),
+    ({"hybrid": False}, {"hybrid": True}, False),
+    ({"bits": {"lt": 2048}}, {"bits": 1024}, True),
+    ({"bits": {"ge": 2048, "lt": 3072}}, {"bits": 3072}, False),
+    ({"bits": {"lt": 2048}}, {}, False),  # missing fact never matches
+])
+def test_rule_matching(match, facts, ok):
+    assert ca.Rule("r", "c", ca.WARN, "d", match).matches(facts) is ok
+
+
+def test_rule_effective_window_is_half_open():
+    r = ca.Rule("r", "c", ca.WARN, "d", effective_from=dt.date(2031, 1, 1), effective_until=dt.date(2036, 1, 1))
+    assert not r.active(dt.date(2030, 12, 31))
+    assert r.active(dt.date(2031, 1, 1)) and r.active(dt.date(2035, 12, 31))
+    assert not r.active(dt.date(2036, 1, 1))
+
+
+@pytest.mark.parametrize("as_of,expected", [
+    (dt.date(2030, 12, 31), None),
+    (dt.date(2031, 1, 1), ca.WARN),
+    (dt.date(2036, 1, 1), ca.FAIL),
+])
+def test_nist_signature_rules_by_date(as_of, expected):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = make_cert(key, -1, 100)
+    r = ca.TargetResult("site", "x")
+    # pin the cert check to real time; only the dated rules move with as_of
+    ca.analyze_cert(r, cert, now=NOW, profile=ca.load_profile("nist", as_of))
+    s = statuses(r)
+    dated = {k: v for k, v in s.items() if k.startswith("cert.key.nist_")}
+    if expected is None:
+        assert dated == {}
+    else:
+        assert list(dated.values()) == [expected]
+        f = next(f for f in r.findings if f.check in dated)
+        assert "NIST IR 8547 Table 2" in f.refs and "NIST IR 8547" in f.refs
+
+
+def test_as_of_moves_certificate_expiry():
+    cert = make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 100)
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, cert, profile=ca.load_profile("baseline", (NOW + dt.timedelta(days=200)).date()))
+    assert statuses(r)["cert.expiry"] == ca.FAIL
+
+
+def test_mozilla_modern_cert_type_and_lifetime():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(rsa.generate_private_key(65537, 2048), -1, 200),
+                    profile=ca.load_profile("mozilla-modern"))
+    s = statuses(r)
+    assert s["cert.type"] == ca.WARN and s["cert.lifetime"] == ca.WARN and s["cert.key"] == ca.PASS
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 60),
+                    profile=ca.load_profile("mozilla-modern"))
+    assert "cert.type" not in statuses(r) and "cert.lifetime" not in statuses(r)
+
+
+def test_baseline_adds_no_profile_findings():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(rsa.generate_private_key(65537, 2048), -1, 500))
+    assert set(statuses(r)) == {"cert.expiry", "cert.key", "cert.sighash"}
+
+
+def test_cipher_profile_allowlist(monkeypatch):
+    offered = ["ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES256-CCM", "AES128-SHA"]
+    monkeypatch.setattr(ca, "_client_ciphers_tls12", lambda: offered)
+    monkeypatch.setattr(ca, "_handshake", lambda *a, **k: ("TLSv1.2", None, b""))
+    r = ca.TargetResult("site", "x")
+    ca.check_ciphers(r, "h", 443, ["TLSv1.2"], profile=ca.load_profile("mozilla-intermediate"))
+    by = {f.check: f for f in r.findings}
+    # only *strong* ciphers outside the list go here; AES128-SHA is already cipher.no_fs
+    assert by["cipher.profile"].status == ca.WARN
+    assert "ECDHE-ECDSA-AES256-CCM" in by["cipher.profile"].detail
+    assert "AES128-SHA" not in by["cipher.profile"].detail
+    r = ca.TargetResult("site", "x")
+    ca.check_ciphers(r, "h", 443, ["TLSv1.2"])
+    assert "cipher.profile" not in statuses(r)
+
+
+def test_hsts_threshold_follows_profile(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Strict-Transport-Security: max-age=31536000\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    assert statuses(r)["http.hsts"] == ca.PASS
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False, profile=ca.load_profile("mozilla-intermediate"))
+    f = next(f for f in r.findings if f.check == "http.hsts")
+    assert f.status == ca.WARN and "63072000 (730 days)" in f.fix
+
+
+def test_pq_missing_status_and_nist_kex_rule(monkeypatch):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: True)
+    monkeypatch.setattr(ca.shutil, "which", lambda b: "/usr/bin/openssl")
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="Negotiated TLS1.3 group: X25519\n", stderr=""))
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443, profile=ca.load_profile("mozilla-intermediate"))
+    assert statuses(r) == {"pq.hybrid_kex": ca.WARN}
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443, profile=ca.load_profile("nist", dt.date(2033, 6, 1)))
+    assert statuses(r) == {"pq.hybrid_kex": ca.INFO, "pq.hybrid_kex.nist_kex_deprecated": ca.WARN}
+
+
+def test_pq_skip_never_triggers_dated_rules(monkeypatch):
+    monkeypatch.setattr(ca, "openssl_supports_mlkem", lambda b: False)
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, "h", 443, profile=ca.load_profile("nist", dt.date(2040, 1, 1)))
+    assert statuses(r) == {"pq.hybrid_kex": ca.SKIP}
+
+
+def test_live_mozilla_modern(strong_server):
+    r = ca.audit_site(f"{HOST}:{strong_server.port}", cafile=strong_server.crt,
+                      http_port=strong_server.hport, profile=ca.load_profile("mozilla-modern"))
+    s = statuses(r)
+    assert s["profile"] == ca.INFO
+    assert s["tls.TLSv1.2"] == ca.WARN       # modern = TLS 1.3 only
+    assert s["http.hsts"] == ca.WARN         # 1 year < 2 years
+    assert s["cert.lifetime"] == ca.WARN     # 201 days > 90
+    assert "cert.type" not in s              # ECDSA is fine
+
+
+def test_cli_profile_and_as_of(strong_server, tmp_path):
+    out = tmp_path / "r.json"
+    code = ca.main(["--site", f"{HOST}:{strong_server.port}", "--cafile", strong_server.crt,
+                    "--http-port", str(strong_server.hport), "--profile", "nist",
+                    "--as-of", "2036-06-01", "--json", str(out), "--no-color"])
+    checks = {f["check"]: f["status"] for f in json.loads(out.read_text())[0]["findings"]}
+    assert checks["cert.key.nist_sig_disallowed"] == ca.FAIL and code == 1
+    assert checks["cert.expiry"] == ca.FAIL  # 200-day cert, evaluated in 2036
+
+
+@pytest.mark.parametrize("args", [["--as-of", "2031-13-01"], ["--profile", "nope"]])
+def test_cli_profile_usage_errors(args):
+    with pytest.raises(SystemExit) as e:
+        ca.main(["--site", "localhost", *args])
+    assert e.value.code == 2
+
+
+def test_missing_profiles_dir_falls_back_to_baseline(tmp_path):
+    assert ca.available_profiles(str(tmp_path)) == ["baseline"]
+    p = ca.load_profile("baseline", dt.date(2031, 1, 1), profile_dir=str(tmp_path))
+    assert p.rules == () and p.hsts_min_age == ca.BASELINE.hsts_min_age and p.as_of.year == 2031
+    with pytest.raises(ValueError, match="needs"):
+        ca.load_profile("nist", profile_dir=str(tmp_path))
