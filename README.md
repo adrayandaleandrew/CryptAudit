@@ -93,11 +93,13 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 
 - **Manifest** (needs androguard): `usesCleartextTraffic` (taking targetSdk < 28 defaults into account), `debuggable` and `allowBackup`
 - **Network Security Config:** whether one is present, which suggests certificate pinning or cleartext rules to review
+- **Cipher calls:** every `Cipher.getInstance(...)` call site in the dex bytecode, with its transformation string resolved when it is a constant. `"AES"` with no mode (ECB by default) and `*/ECB/*` are FAIL, DES/3DES/RC4/Blowfish and textbook RSA (`NoPadding`) are FAIL, RSA PKCS#1 v1.5 is WARN, CBC/CTR is INFO, GCM/CCM/ChaCha20-Poly1305/RSA-OAEP is PASS. Arguments built at runtime are listed as unresolved (INFO) with their call sites. Stdlib only; no androguard needed.
 - **Code and resources:** a string scan of `.dex`, `.so` and config files (see below)
 
 ### iOS (`--ipa`)
 
 - **App Transport Security** in `Info.plist`: `NSAllowsArbitraryLoads`, web content and media exceptions, and, for each exception domain, insecure HTTP loads, minimum TLS 1.0/1.1 and disabled forward secrecy
+- **FairPlay encryption:** App Store downloads have an encrypted main binary (`cryptid` 1 in `LC_ENCRYPTION_INFO`). The binary is then left out of the string scan and the result is INCONCLUSIVE instead of a false clean. Audit a pre-store build (Xcode archive, ad-hoc or enterprise export) for a meaningful result.
 - **Code and resources:** a string scan of the main executable and bundled config files
 
 ### Mobile string scan rules
@@ -106,7 +108,7 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 |---|---|---|
 | `http_url` | WARN | `http://` URLs (localhost, emulator and common XML namespace hosts are ignored) |
 | `ecb` | FAIL | `*/ECB/*` cipher transformations |
-| `aes_default` | INFO | A bare `"AES"` string (may mean the ECB default) |
+| `aes_default` | INFO | A bare `"AES"` string (may mean the ECB default). Dropped for APKs whose dex parsed, where the resolved cipher calls above replace it |
 | `des`, `rc4` | FAIL | DES, 3DES and RC4 usage |
 | `md5`, `sha1` | WARN | MD5 and SHA-1 digests, HMACs and signatures |
 | `trust_all` | FAIL | Trust-all certificate managers (detected by name) |

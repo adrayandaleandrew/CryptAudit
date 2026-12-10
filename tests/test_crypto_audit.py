@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -1078,7 +1079,8 @@ def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
                     r"|NIST IR 8547|MASVS-[A-Z]+-\d)$")
     for key, refs in ca.REFS.items():
-        assert refs, key
+        # an empty list is an explicit "no refs" override of a broader prefix
+        assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
         assert len(refs) == len(set(refs)), key
         for ref in refs:
             assert rx.match(ref), (key, ref)
@@ -1290,3 +1292,266 @@ def test_missing_profiles_dir_falls_back_to_baseline(tmp_path):
     assert p.rules == () and p.hsts_min_age == ca.BASELINE.hsts_min_age and p.as_of.year == 2031
     with pytest.raises(ValueError, match="needs"):
         ca.load_profile("nist", profile_dir=str(tmp_path))
+
+
+# ---------------- M5: FairPlay / Mach-O encryption ----------------
+def make_macho(cryptid=None, is64=True, big=False, payload=b""):
+    e = ">" if big else "<"
+    magic = 0xFEEDFACF if is64 else 0xFEEDFACE
+    cmds = struct.pack(e + "II", 0x1B, 24) + b"\0" * 16  # LC_UUID first, so we must walk past it
+    if cryptid is not None:
+        cmd, size = (0x2C, 24) if is64 else (0x21, 20)
+        cmds += struct.pack(e + "IIIII", cmd, size, 0x4000, 0x1000, cryptid) + (b"\0" * 4 if is64 else b"")
+    ncmds = 2 if cryptid is not None else 1
+    hdr = struct.pack(e + "IiiIIII", magic, 0x0100000C, 0, 2, ncmds, len(cmds), 0) + (b"\0" * 4 if is64 else b"")
+    return hdr + cmds + payload
+
+
+def make_fat(*slices, fat64=False):
+    n, step = len(slices), 0x1000
+    out = struct.pack(">II", 0xCAFEBABF if fat64 else 0xCAFEBABE, n)
+    for i, sl in enumerate(slices):
+        off = step * (i + 1)
+        out += (struct.pack(">iiQQII", 0, 0, off, len(sl), 12, 0) if fat64
+                else struct.pack(">iiIII", 0, 0, off, len(sl), 12))
+    body = bytearray(step * (n + 1))
+    for i, sl in enumerate(slices):
+        body[step * (i + 1): step * (i + 1) + len(sl)] = sl
+    body[:len(out)] = out
+    return bytes(body)
+
+
+@pytest.mark.parametrize("data,expected", [
+    (make_macho(1), [1]),
+    (make_macho(0), [0]),
+    (make_macho(None), [0]),                       # no LC_ENCRYPTION_INFO at all
+    (make_macho(1, is64=False), [1]),
+    (make_macho(1, big=True), [1]),
+    (make_macho(1, is64=False, big=True), [1]),
+    (make_fat(make_macho(0), make_macho(1)), [0, 1]),
+    (make_fat(make_macho(1), fat64=True), [1]),
+    (b"\xca\xfe\xba\xbe\x00\x00\x00\x34" + b"\0" * 64, None),  # Java class file, same magic
+    (make_macho(1)[:30], None),                    # truncated
+    (b"just some bytes", None),
+    (b"", None),
+])
+def test_macho_encryption(data, expected):
+    assert ca.macho_encryption(data) == expected
+
+
+def test_ipa_fairplay_encrypted_binary_is_inconclusive_not_clean(tmp_path):
+    p = tmp_path / "store.ipa"
+    # strings inside an encrypted binary are ciphertext noise and must not be reported
+    make_ipa(p, {"CFBundleExecutable": "Demo"}, make_macho(1, payload=b"\0AKIAABCDEFGHIJKLMNOP\0"))
+    r = ca.audit_ipa(str(p))
+    s = statuses(r)
+    assert s["ipa.fairplay"] == ca.INCONCLUSIVE
+    assert s["code.scan"] == ca.INCONCLUSIVE and "code.aws_key" not in s
+    assert r.worst == ca.INCONCLUSIVE
+
+
+def test_ipa_plain_binary_passes_fairplay_and_is_scanned(tmp_path):
+    p = tmp_path / "dev.ipa"
+    make_ipa(p, {"CFBundleExecutable": "Demo"}, make_macho(0, payload=b"\0AKIAABCDEFGHIJKLMNOP\0"))
+    s = statuses(ca.audit_ipa(str(p)))
+    assert s["ipa.fairplay"] == ca.PASS and s["code.aws_key"] == ca.FAIL
+
+
+def test_ipa_non_macho_binary_has_no_fairplay_finding(tmp_path):
+    p = tmp_path / "x.ipa"
+    make_ipa(p, {"CFBundleExecutable": "Demo"}, b"not mach-o")
+    assert "ipa.fairplay" not in statuses(ca.audit_ipa(str(p)))
+
+
+# ---------------- M3: Cipher.getInstance argument resolution ----------------
+CIPHER_STRINGS = [b"Ljavax/crypto/Cipher;", b"getInstance", b"Lcom/app/A;", b"run", b"helper", b"other",
+                  b"AES", b"AES/GCM/NoPadding", b"RSA/ECB/PKCS1Padding", b"DESede/CBC/PKCS5Padding"]
+S = {s.decode(): i for i, s in enumerate(CIPHER_STRINGS)}
+GET_INSTANCE, OTHER_STATIC = 0, 3  # method ids below
+
+
+def const_string(reg, sidx):
+    return [0x1A | reg << 8, sidx]
+
+
+def const_string_jumbo(reg, sidx):
+    return [0x1B | reg << 8, sidx & 0xFFFF, sidx >> 16]
+
+
+def invoke_static(midx, *regs):
+    r = list(regs) + [0] * (5 - len(regs))
+    return [0x71 | len(regs) << 12 | r[4] << 8, midx, r[0] | r[1] << 4 | r[2] << 8 | r[3] << 12]
+
+
+def invoke_static_range(midx, first, count):
+    return [0x77 | count << 8, midx, first]
+
+
+def move_object(dst, src):
+    return [0x07 | (src << 4 | dst) << 8]
+
+
+def sget_object(reg, field=0):
+    return [0x62 | reg << 8, field]
+
+
+RETURN_VOID = [0x0E]
+
+
+def make_code_dex(methods, strings=CIPHER_STRINGS):
+    """methods: {name: insn units} for class Lcom/app/A; (direct methods).
+
+    Tables: types [Cipher, A]; method ids [Cipher.getInstance, A.run, A.helper, A.other].
+    """
+    names = {"run": 1, "helper": 2, "other": 3}
+    types = [S["Ljavax/crypto/Cipher;"], S["Lcom/app/A;"]]
+    mids = [(0, S["getInstance"]), (1, S["run"]), (1, S["helper"]), (1, S["other"])]
+    str_ids_off = 0x70
+    type_ids_off = str_ids_off + 4 * len(strings)
+    mids_off = type_ids_off + 4 * len(types)
+    cdefs_off = mids_off + 8 * len(mids)
+    data_off = cdefs_off + 32
+    data = bytearray()
+
+    def uleb(n):
+        out = b""
+        while True:
+            b, n = n & 0x7F, n >> 7
+            out += bytes([b | (0x80 if n else 0)])
+            if not n:
+                return out
+
+    sids = []
+    for s in strings:
+        sids.append(data_off + len(data))
+        data += uleb(len(s)) + s + b"\0"
+    code_offs = {}
+    for name, insns in methods.items():
+        while (data_off + len(data)) % 4:
+            data += b"\0"
+        code_offs[name] = data_off + len(data)
+        data += struct.pack("<HHHHII", 4, 0, 2, 0, 0, len(insns)) + struct.pack(f"<{len(insns)}H", *insns)
+    cdata_off = data_off + len(data)
+    ordered = sorted(methods, key=lambda n: names[n])
+    data += uleb(0) + uleb(0) + uleb(len(ordered)) + uleb(0)
+    prev = 0
+    for name in ordered:
+        data += uleb(names[name] - prev) + uleb(9) + uleb(code_offs[name])
+        prev = names[name]
+    hdr = bytearray(0x70)
+    hdr[0:8] = b"dex\n035\0"
+    struct.pack_into("<II", hdr, 0x38, len(strings), str_ids_off)
+    struct.pack_into("<8I", hdr, 0x40, len(types), type_ids_off, 0, 0, 0, 0, len(mids), mids_off)
+    struct.pack_into("<II", hdr, 0x60, 1, cdefs_off)
+    body = b"".join(struct.pack("<I", o) for o in sids)
+    body += b"".join(struct.pack("<I", t) for t in types)
+    body += b"".join(struct.pack("<HHI", c, 0, n) for c, n in mids)
+    body += struct.pack("<8I", 1, 1, 0, 0, 0, 0, cdata_off, 0)
+    return bytes(hdr) + body + bytes(data)
+
+
+def _calls(methods):
+    return sorted(ca.dex_cipher_calls(make_code_dex(methods)), key=str)
+
+
+def test_dex_resolves_const_string_argument():
+    assert _calls({"run": const_string(0, S["AES/GCM/NoPadding"]) + invoke_static(GET_INSTANCE, 0) + RETURN_VOID}) \
+        == [("AES/GCM/NoPadding", "Lcom/app/A;->run")]
+
+
+def test_dex_resolves_jumbo_range_and_move_object():
+    calls = _calls({
+        "run": const_string_jumbo(2, S["AES"]) + invoke_static_range(GET_INSTANCE, 2, 1) + RETURN_VOID,
+        "helper": const_string(1, S["RSA/ECB/PKCS1Padding"]) + move_object(3, 1)
+        + invoke_static(GET_INSTANCE, 3) + RETURN_VOID,
+    })
+    assert calls == [("AES", "Lcom/app/A;->run"), ("RSA/ECB/PKCS1Padding", "Lcom/app/A;->helper")]
+
+
+def test_dex_overwritten_register_is_unresolved_not_stale():
+    calls = _calls({"run": const_string(0, S["AES/GCM/NoPadding"]) + sget_object(0)
+                    + invoke_static(GET_INSTANCE, 0) + RETURN_VOID})
+    assert calls == [(None, "Lcom/app/A;->run")]
+
+
+def test_dex_uses_first_argument_register_only():
+    # getInstance(transformation=v1, provider=v0)
+    calls = _calls({"run": const_string(0, S["AES"]) + const_string(1, S["AES/GCM/NoPadding"])
+                    + invoke_static(GET_INSTANCE, 1, 0) + RETURN_VOID})
+    assert calls == [("AES/GCM/NoPadding", "Lcom/app/A;->run")]
+
+
+def test_dex_ignores_other_static_calls():
+    assert _calls({"run": const_string(0, S["AES"]) + invoke_static(OTHER_STATIC, 0) + RETURN_VOID}) == []
+
+
+def test_dex_skips_payload_that_looks_like_code():
+    # fill-array-data payload whose data units decode as "const-string v0, AES" if mis-walked
+    payload = [0x0300, 2, 2, 0, 0x001A, S["AES"]]
+    calls = _calls({"run": const_string(0, S["AES/GCM/NoPadding"]) + [0x28 | (1 + len(payload)) << 8]
+                    + payload + invoke_static(GET_INSTANCE, 0) + RETURN_VOID})
+    assert calls == [("AES/GCM/NoPadding", "Lcom/app/A;->run")]
+
+
+def test_dex_without_cipher_and_garbage():
+    assert ca.dex_cipher_calls(make_dex([b"AES"])) == []
+    assert ca.dex_cipher_calls(b"not a dex") is None
+    good = make_code_dex({"run": const_string(0, S["AES"]) + invoke_static(GET_INSTANCE, 0) + RETURN_VOID})
+    assert ca.dex_cipher_calls(good[:-12]) is None  # truncated class data / code
+
+
+@pytest.mark.parametrize("t,key,status", [
+    ("AES", "aes_default", ca.FAIL),
+    ("aes", "aes_default", ca.FAIL),
+    ("AES/ECB/PKCS5Padding", "ecb", ca.FAIL),
+    ("AES_256/GCM/NoPadding", "strong", ca.PASS),
+    ("AES/GCM/NoPadding", "strong", ca.PASS),
+    ("AES/GCM-SIV/NoPadding", "strong", ca.PASS),
+    ("AES/CBC/PKCS7Padding", "unauthenticated", ca.INFO),
+    ("AES/CTR/NoPadding", "unauthenticated", ca.INFO),
+    ("ChaCha20/Poly1305/NoPadding", "strong", ca.PASS),
+    ("ChaCha20-Poly1305", "strong", ca.PASS),
+    ("RSA", "rsa_pkcs1", ca.WARN),
+    ("RSA/ECB/PKCS1Padding", "rsa_pkcs1", ca.WARN),
+    ("RSA/ECB/NoPadding", "rsa_nopad", ca.FAIL),
+    ("RSA/ECB/OAEPWithSHA-256AndMGF1Padding", "strong", ca.PASS),
+    ("DESede/CBC/PKCS5Padding", "legacy", ca.FAIL),
+    ("RC4", "legacy", ca.FAIL),
+    ("PBEWithMD5AndDES", "legacy", ca.FAIL),
+    ("Foo/Bar", "other", ca.INFO),
+    (None, "unresolved", ca.INFO),
+])
+def test_classify_transformation(t, key, status):
+    assert ca.classify_transformation(t) == (key, status)
+
+
+def test_cipher_call_findings_group_order_and_refs():
+    fs = ca.cipher_call_findings([("AES/GCM/NoPadding", "La;->x"), ("AES", "Lb;->y"), (None, "Lc;->z"),
+                                  ("RSA/ECB/PKCS1Padding", "Ld;->w"), ("AES", "Le;->v")])
+    assert [f.check for f in fs] == ["code.cipher.aes_default", "code.cipher.rsa_pkcs1",
+                                     "code.cipher.unresolved", "code.cipher.strong"]
+    assert "2 call site(s)" in fs[0].detail and "Lb;->y" in fs[0].detail and "Le;->v" in fs[0].detail
+    assert "CWE-327" in fs[0].refs and "CWE-780" in fs[1].refs and fs[2].refs == []
+
+
+def test_apk_cipher_calls_replace_bare_aes_string_rule(tmp_path):
+    p = tmp_path / "c.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("classes.dex", make_code_dex({"run": const_string(0, S["AES"])
+                                                 + invoke_static(GET_INSTANCE, 0) + RETURN_VOID}))
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["code.cipher.aes_default"] == ca.FAIL
+    assert "code.aes_default" not in s  # the old string heuristic is superseded
+
+
+def test_apk_without_cipher_calls_passes_and_bad_dex_is_inconclusive(tmp_path):
+    p = tmp_path / "c.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("classes.dex", make_dex([b"MD5"]))
+        z.writestr("classes2.dex", b"dex\n035\0" + b"\xff" * 0x80)  # header points nowhere
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["code.cipher"] in (ca.PASS, ca.INCONCLUSIVE)
+    r = ca.audit_apk(str(p))
+    by = [f for f in r.findings if f.check == "code.cipher"]
+    assert {f.status for f in by} == {ca.PASS, ca.INCONCLUSIVE}
+    assert any("classes2.dex" in f.detail for f in by)
