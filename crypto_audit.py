@@ -36,6 +36,19 @@ import urllib.parse
 import uuid
 from dataclasses import asdict, dataclass, field
 
+try:  # optional: DNS / email checks (--dns, --email)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # dnspython's DSA support triggers a cryptography deprecation warning
+        import dns.dnssec
+        import dns.exception
+        import dns.flags
+        import dns.name
+        import dns.rdataclass
+        import dns.rdatatype
+        import dns.resolver
+except ImportError:
+    dns = None
+
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes
@@ -89,6 +102,13 @@ REFS: dict[str, list[str]] = {
     "cert.distrust":  ["CWE-295", *_TLS],
     "cert.sighash":   ["CWE-328", *_TLS],
     "pq.hybrid_kex":  ["NIST IR 8547"],
+    "dns.dnssec":     ["RFC 4033", "RFC 9904"],
+    "dns.dnssec.nsec3": ["RFC 9276"],
+    "dns.dnssec.nsec3_optout": ["RFC 9276"],
+    "dns.dnssec.ds_digest": ["RFC 9905"],
+    "dns.caa":        ["RFC 8659"],
+    "dns.https_rr":   ["RFC 9460"],
+    "dns.ech":        ["RFC 9848"],
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
     "http.redirect":  ["CWE-319", "WSTG-CRYP-03"],
     "cookie":         ["WSTG-SESS-02"],
@@ -3092,6 +3112,282 @@ def refs_html(f: Finding) -> str:
 
 
 # --------------------------------------------------------------------------
+# DNS checks (--dns): D1 DNSSEC, D2 DNSSEC algorithms, D6 CAA, D10 HTTPS/SVCB + ECH
+# --------------------------------------------------------------------------
+@dataclass
+class DnsAnswer:
+    status: str = "ok"                # ok | nodata | nxdomain | error
+    rrset: object = None
+    sigs: object = None
+    error: str = ""
+
+    @property
+    def records(self) -> list:
+        return list(self.rrset) if self.rrset is not None else []
+
+
+def dns_lookup(name: str, rtype: str, dnssec: bool = False) -> DnsAnswer:
+    """One query through the system resolver. Tests replace this function."""
+    r = dns.resolver.Resolver()
+    r.lifetime = TIMEOUT
+    if dnssec:
+        r.use_edns(0, dns.flags.DO, 1232)
+    try:
+        ans = r.resolve(name, rtype, raise_on_no_answer=False)
+    except dns.resolver.NXDOMAIN:
+        return DnsAnswer("nxdomain")
+    except dns.exception.DNSException as e:
+        return DnsAnswer("error", error=str(e) or type(e).__name__)
+    if ans.rrset is None:
+        return DnsAnswer("nodata")
+    sigs = None
+    if dnssec:
+        try:
+            sigs = ans.response.find_rrset(ans.response.answer, ans.rrset.name, dns.rdataclass.IN,
+                                           dns.rdatatype.RRSIG, ans.rrset.rdtype)
+        except KeyError:
+            pass
+    return DnsAnswer("ok", ans.rrset, sigs)
+
+
+# IANA DNSSEC registries ("Use for DNSSEC Signing" / "Use for DNSSEC Delegation"), canonical per RFC 9904.
+DNSSEC_ALGS = {1: ("RSAMD5", FAIL), 3: ("DSA", FAIL), 5: ("RSASHA1", FAIL), 6: ("DSA-NSEC3-SHA1", FAIL),
+               7: ("RSASHA1-NSEC3-SHA1", FAIL), 8: ("RSASHA256", PASS), 10: ("RSASHA512", WARN),
+               12: ("ECC-GOST", FAIL), 13: ("ECDSAP256SHA256", PASS), 14: ("ECDSAP384SHA384", PASS),
+               15: ("ED25519", PASS), 16: ("ED448", PASS)}
+DS_DIGESTS = {1: "SHA-1", 2: "SHA-256", 3: "GOST R 34.11-94", 4: "SHA-384"}
+_INSECURE_ALGS = {1, 3, 5, 6, 7, 12}  # validators treat these as insecure/unsupported (RFC 9905, IANA)
+
+
+def dnskey_rsa_bits(key) -> int | None:
+    """Modulus size of an RSA DNSKEY (RFC 3110 wire format), else None."""
+    if key.algorithm not in (1, 5, 7, 8, 10):
+        return None
+    k = key.key
+    if not k:
+        return 0
+    if k[0]:
+        n = k[1 + k[0]:]
+    else:
+        n = k[3 + int.from_bytes(k[1:3], "big"):]
+    return int.from_bytes(n, "big").bit_length()
+
+
+def analyze_dnssec(res, domain: str, now: dt.datetime):
+    ds = dns_lookup(domain, "DS")
+    keys = dns_lookup(domain, "DNSKEY", dnssec=True)
+    if "error" in (ds.status, keys.status):
+        res.add("dns.dnssec", INCONCLUSIVE, f"DNSSEC lookups failed: {ds.error or keys.error}")
+        return
+    if not ds.records and not keys.records:
+        res.add("dns.dnssec", WARN, "Zone is not DNSSEC-signed (no DS at the parent, no DNSKEY)",
+                "Sign the zone (ECDSAP256SHA256 or ED25519) and publish the DS at the registrar.")
+        return
+    if keys.records and not ds.records:
+        res.add("dns.dnssec", WARN, "DNSKEY published but no DS at the parent: signatures are not validated "
+                "by anyone (island of security)", "Publish the DS record at the registrar.")
+    elif ds.records and not keys.records:
+        res.add("dns.dnssec", FAIL, "DS at the parent but no DNSKEY in the zone: validating resolvers fail "
+                "to resolve the domain (bogus)", "Republish the DNSKEY or remove the DS at the registrar.")
+        return
+    analyze_dnssec_algorithms(res, domain, ds.records, keys.records)
+    name = dns.name.from_text(domain)  # absolute: a plain str is taken as relative by make_ds
+    if ds.records:
+        if {d.algorithm for d in ds.records} <= _INSECURE_ALGS:
+            res.add("dns.dnssec", WARN, "Every DS uses an algorithm validators treat as insecure "
+                    "(RFC 9905 / IANA): the zone is effectively unsigned", "Roll to ECDSAP256SHA256 or ED25519.")
+            return
+        matched = False
+        for d in ds.records:
+            for k in keys.records:
+                try:
+                    if dns.dnssec.make_ds(name, k, dns.dnssec.DSDigest(d.digest_type)) == d:
+                        matched = True
+                except (ValueError, dns.exception.DNSException):
+                    continue
+        if not matched:
+            res.add("dns.dnssec", FAIL, "No DNSKEY matches the DS at the parent: validating resolvers fail to "
+                    "resolve the domain (bogus)", "Fix the key rollover: publish a DS for the active KSK.")
+            return
+    soa = dns_lookup(domain, "SOA", dnssec=True)
+    keyring = {name: keys.rrset}
+    expiries = []
+    for label, ans in (("DNSKEY", keys), ("SOA", soa)):
+        if ans.rrset is None or ans.sigs is None:
+            res.add("dns.dnssec", FAIL, f"{label} RRset has no RRSIG", "Re-sign the zone.")
+            return
+        try:
+            dns.dnssec.validate(ans.rrset, ans.sigs, keyring, now=now.timestamp())
+        except dns.dnssec.ValidationFailure as e:
+            res.add("dns.dnssec", FAIL, f"{label} signature does not validate ({e}): bogus for validating "
+                    "resolvers", "Re-sign the zone; check the signer's clock and key rollover.")
+            return
+        expiries += [(dt.datetime.fromtimestamp(sig.inception, dt.timezone.utc),
+                      dt.datetime.fromtimestamp(sig.expiration, dt.timezone.utc)) for sig in ans.sigs]
+    if ds.records:
+        res.add("dns.dnssec", PASS, "DNSSEC chain from the parent DS to the DNSKEY and SOA validates "
+                "(the parent's DS is taken from the resolver)")
+    # Online signers use validity windows of a day or two, so "under 3 days left" alone would always fire:
+    # warn when less than min(3 days, a quarter of the signature's own window) remains.
+    stale = [(inc, exp) for inc, exp in expiries if exp - now < min(dt.timedelta(days=3), (exp - inc) / 4)]
+    if stale:
+        inc, exp = min(stale, key=lambda x: x[1])
+        res.add("dns.dnssec.expiry", WARN, f"An RRSIG expires {exp:%Y-%m-%d %H:%M} UTC, with under a quarter of "
+                f"its {(exp - inc).days}-day validity left: the signer may have stopped re-signing",
+                "Check that the signer is re-signing the zone.")
+
+
+def analyze_dnssec_algorithms(res, domain, ds_records, key_records):
+    for alg in sorted({k.algorithm for k in key_records}):
+        name, st = DNSSEC_ALGS.get(alg, (f"algorithm {alg}", WARN))
+        detail = {FAIL: "MUST NOT be used for signing (IANA registry, RFC 9904/9905)",
+                  WARN: "NOT RECOMMENDED for signing (IANA registry)" if alg == 10 else "unknown algorithm",
+                  PASS: "recommended or allowed for signing"}[st]
+        res.add(f"dns.dnssec.alg.{alg}", st, f"DNSKEY algorithm {alg} {name}: {detail}",
+                "" if st == PASS else "Roll to ECDSAP256SHA256 (13) or ED25519 (15).")
+    for k in key_records:
+        bits = dnskey_rsa_bits(k)
+        if bits is not None and bits < 2048:
+            role = "KSK" if k.flags & 1 else "ZSK"
+            res.add("dns.dnssec.rsa_size", WARN, f"RSA {role} of {bits} bits (tool threshold 2048, not an RFC "
+                    "requirement)", "Use RSA 2048+ or move to ECDSAP256SHA256.")
+    digests = {d.digest_type for d in ds_records}
+    if 3 in digests:
+        res.add("dns.dnssec.ds_digest", FAIL, "DS uses GOST R 34.11-94 (MUST NOT, IANA)", "Publish a SHA-256 DS.")
+    if 1 in digests:
+        if digests & {2, 4}:
+            res.add("dns.dnssec.ds_digest", INFO, "A SHA-1 DS is published next to SHA-256/384 "
+                    "(SHA-1 MUST NOT be used for delegation, RFC 9905)", "Remove the SHA-1 DS.")
+        else:
+            res.add("dns.dnssec.ds_digest", WARN, "Only a SHA-1 DS is published (MUST NOT for delegation, "
+                    "RFC 9905)", "Publish a SHA-256 DS and remove the SHA-1 one.")
+    p = dns_lookup(domain, "NSEC3PARAM")
+    if p.records:
+        n3 = p.records[0]
+        salt = n3.salt.hex() if n3.salt else "-"
+        if n3.iterations > 100:
+            res.add("dns.dnssec.nsec3", FAIL, f"NSEC3 with {n3.iterations} iterations: commonly treated as "
+                    "insecure by validators (RFC 9276 Appendix A)", "Use NSEC3 iterations 0 and no salt.")
+        elif n3.iterations > 0:
+            res.add("dns.dnssec.nsec3", WARN, f"NSEC3 with {n3.iterations} iterations (RFC 9276: MUST be 0; "
+                    "validators MAY treat it as insecure)", "Use NSEC3 iterations 0 and no salt.")
+        else:
+            res.add("dns.dnssec.nsec3", PASS if salt == "-" else INFO,
+                    f"NSEC3 iterations 0, salt {salt}" + ("" if salt == "-" else " (RFC 9276: SHOULD NOT use a salt)"))
+        if n3.flags & 1:
+            res.add("dns.dnssec.nsec3_optout", INFO, "NSEC3 opt-out set (NOT RECOMMENDED for small zones, RFC 9276)")
+    elif p.status in ("nodata", "nxdomain"):
+        res.add("dns.dnssec.nsec3", INFO, "Zone uses NSEC: its names can be enumerated (zone walking)",
+                "Acceptable for public zones; use NSEC3 (0 iterations) or online signing to prevent it.")
+
+
+KNOWN_CAA_TAGS = {"issue", "issuewild", "iodef", "contactemail", "contactphone", "issuemail", "issuevmc"}
+
+
+def analyze_caa(res, domain: str):
+    labels = domain.rstrip(".").split(".")
+    for i in range(len(labels)):  # climb up to, not including, the root (RFC 8659 3); CNAMEs not followed
+        name = ".".join(labels[i:])
+        a = dns_lookup(name, "CAA")
+        if a.status == "error":
+            res.add("dns.caa", INCONCLUSIVE, f"CAA lookup for {name} failed: {a.error}")
+            return
+        if a.records:
+            break
+    else:
+        res.add("dns.caa", INFO, f"No CAA record for {domain} or its parents: any CA may issue certificates",
+                f'Publish CAA, e.g. {domain}. CAA 0 issue "letsencrypt.org", plus an iodef contact.')
+        return
+    by: dict[str, list[str]] = {}
+    for r in a.records:
+        tag = r.tag.decode(errors="replace").lower()
+        value = r.value.decode(errors="replace")
+        by.setdefault(tag, []).append(value)
+        if r.flags & 128 and tag not in KNOWN_CAA_TAGS:
+            res.add("dns.caa.critical", WARN, f"Critical CAA property '{tag}' unknown to CAs: compliant CAs must "
+                    "refuse to issue", "Remove the critical flag or the unknown tag.")
+    where = "" if name == domain else f" (inherited from {name})"
+    issuers = sorted({v.split(";")[0].strip() or "none (';')" for v in by.get("issue", [])})
+    wild = sorted({v.split(";")[0].strip() or "none (';')" for v in by.get("issuewild", [])})
+    detail = f"CAA{where}: issue {', '.join(issuers) or '(none: no issue tag)'}"
+    if wild:
+        detail += f"; issuewild {', '.join(wild)}"
+    res.add("dns.caa", PASS if issuers or wild else INFO, detail)
+    if "iodef" not in by:
+        res.add("dns.caa.iodef", INFO, "No CAA iodef: CAs have no contact to report refused requests",
+                f'Add {domain}. CAA 0 iodef "mailto:security@{domain}".')
+
+
+HPKE_KEM = {0x0010: "DHKEM(P-256)", 0x0011: "DHKEM(P-384)", 0x0012: "DHKEM(P-521)", 0x0020: "DHKEM(X25519)",
+            0x0021: "DHKEM(X448)"}
+HPKE_KDF = {1: "HKDF-SHA256", 2: "HKDF-SHA384", 3: "HKDF-SHA512"}
+HPKE_AEAD = {1: "AES-128-GCM", 2: "AES-256-GCM", 3: "ChaCha20Poly1305"}
+
+
+def parse_ech_configs(data: bytes) -> list[dict]:
+    """ECHConfigList -> [{version, public_name, kem, suites}] (unknown versions only get 'version')."""
+    out, i = [], 2
+    end = 2 + int.from_bytes(data[:2], "big")
+    while i + 4 <= min(end, len(data)):
+        ver, ln = struct.unpack_from("!HH", data, i)
+        body, i = data[i + 4:i + 4 + ln], i + 4 + ln
+        cfg = {"version": ver}
+        if ver == 0xFE0D and len(body) >= 7:
+            kem = struct.unpack_from("!H", body, 1)[0]
+            pk_len = struct.unpack_from("!H", body, 3)[0]
+            j = 5 + pk_len
+            cs_len = struct.unpack_from("!H", body, j)[0]
+            suites = [struct.unpack_from("!HH", body, j + 2 + k) for k in range(0, cs_len, 4)]
+            j += 2 + cs_len + 1
+            pn = body[j + 1:j + 1 + body[j]].decode(errors="replace")
+            cfg.update(kem=HPKE_KEM.get(kem, f"0x{kem:04x}"), public_name=pn,
+                       suites=[f"{HPKE_KDF.get(a, a)}/{HPKE_AEAD.get(b, b)}" for a, b in suites])
+        out.append(cfg)
+    return out
+
+
+def analyze_https_rr(res, host: str):
+    a = dns_lookup(host, "HTTPS")
+    if a.status == "error":
+        res.add("dns.https_rr", INCONCLUSIVE, f"HTTPS record lookup failed: {a.error}")
+        return
+    if not a.records:
+        res.add("dns.https_rr", INFO, f"No HTTPS (SVCB) record for {host} (optional; needed to publish ECH)")
+        return
+    for r in a.records:
+        params = {int(k): v for k, v in r.params.items()}
+        alpn = [x.decode() if isinstance(x, bytes) else str(x) for x in getattr(params.get(1), "ids", ())]
+        res.add("dns.https_rr", INFO, f"HTTPS record priority {r.priority} target {r.target}"
+                + (f", ALPN {', '.join(alpn)}" if alpn else ""))
+        ech = params.get(5)
+        if ech is not None:
+            cfgs = parse_ech_configs(ech.ech)
+            desc = "; ".join(f"{c.get('public_name', '?')} {c.get('kem', hex(c['version']))} "
+                             f"{', '.join(c.get('suites', []))}".strip() for c in cfgs)
+            res.add("dns.ech", INFO, f"Encrypted Client Hello config published: {desc}")
+
+
+def audit_dns(domain: str, profile=None) -> TargetResult:
+    p = profile or BASELINE
+    domain = domain.strip().rstrip(".").lower()
+    res = TargetResult("dns", domain)
+    if dns is None:
+        res.add("dns.lookup", SKIP, "dnspython not installed; DNS checks skipped", "pip install dnspython")
+        return res
+    probe = dns_lookup(domain, "SOA")
+    if probe.status == "error":
+        res.add("dns.lookup", INCONCLUSIVE, f"DNS lookups failed: {probe.error}", "Check the resolver / network.")
+        return res
+    if probe.status == "nxdomain":
+        res.add("dns.lookup", FAIL, f"{domain} does not exist (NXDOMAIN)")
+        return res
+    analyze_dnssec(res, domain, p.now)
+    analyze_caa(res, domain)
+    analyze_https_rr(res, domain)
+    return res
+
+
+# --------------------------------------------------------------------------
 # X3 CBOM export (CycloneDX 1.6 cryptographic-asset components)
 # --------------------------------------------------------------------------
 # name: (primitive, mode, parameterSetIdentifier, classicalSecurityLevel, nistQuantumSecurityLevel, cryptoFunctions)
@@ -3312,8 +3608,8 @@ def parse_targets(path):
             if not line:
                 continue
             parts = line.split(None, 1)
-            if len(parts) != 2 or parts[0] not in ("site", "apk", "ipa"):
-                raise ValueError(f"{path}:{n}: expected 'site host[:port]' | 'apk path' | 'ipa path'")
+            if len(parts) != 2 or parts[0] not in ("site", "apk", "ipa", "dns"):
+                raise ValueError(f"{path}:{n}: expected 'site host[:port]' | 'apk path' | 'ipa path' | 'dns domain'")
             out.append((parts[0], parts[1]))
     return out
 
@@ -3329,6 +3625,8 @@ def main(argv=None):
     ap.add_argument("--site", action="append", default=[], help="host[:port] (default port 443)")
     ap.add_argument("--apk", action="append", default=[])
     ap.add_argument("--ipa", action="append", default=[])
+    ap.add_argument("--dns", action="append", default=[], metavar="DOMAIN",
+                    help="DNS checks: DNSSEC, CAA, HTTPS record/ECH (needs dnspython)")
     ap.add_argument("--targets", help="file with lines: site host[:port] | apk path | ipa path")
     ap.add_argument("--cafile", help="CA bundle for internal CA")
     ap.add_argument("--insecure", action="store_true", help="treat cert verification failure as INFO (dev self-signed)")
@@ -3347,6 +3645,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     targets = [("site", s) for s in a.site] + [("apk", p) for p in a.apk] + [("ipa", p) for p in a.ipa]
+    targets += [("dns", d) for d in a.dns]
     if a.targets:
         targets += parse_targets(a.targets)
     if not targets:
@@ -3363,6 +3662,8 @@ def main(argv=None):
             results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile))
         elif kind == "apk":
             results.append(audit_apk(t, profile))
+        elif kind == "dns":
+            results.append(audit_dns(t, profile))
         else:
             results.append(audit_ipa(t))
 
