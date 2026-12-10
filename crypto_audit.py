@@ -23,6 +23,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import warnings
@@ -94,6 +95,10 @@ REFS: dict[str, list[str]] = {
     "code.no_hostname": ["CWE-297", "MASVS-NETWORK-1"],
     "code.private_key": ["CWE-321", "MASVS-CRYPTO-2"],
     "code.aws_key":   ["CWE-798"],
+    "code.cipher":    ["CWE-327", "MASVS-CRYPTO-1"],
+    "code.cipher.rsa_pkcs1": ["CWE-780", "MASVS-CRYPTO-1"],
+    "code.cipher.rsa_nopad": ["CWE-780", "MASVS-CRYPTO-1"],
+    "code.cipher.unresolved": [],
 }
 
 
@@ -710,6 +715,250 @@ def extract_strings(data: bytes) -> bytes:
     return b"\n".join(s.replace(b"\n", b" ") for s in parts)
 
 
+# --------------------------------------------------------------------------
+# Mach-O encryption (M5): FairPlay-encrypted App Store binaries
+# --------------------------------------------------------------------------
+_MACHO_THIN = {b"\xce\xfa\xed\xfe": ("<", False), b"\xcf\xfa\xed\xfe": ("<", True),
+               b"\xfe\xed\xfa\xce": (">", False), b"\xfe\xed\xfa\xcf": (">", True)}
+_LC_ENCRYPTION_INFO, _LC_ENCRYPTION_INFO_64 = 0x21, 0x2C
+
+
+def _macho_cryptid(data: bytes, off: int) -> int | None:
+    kind = _MACHO_THIN.get(data[off:off + 4])
+    if kind is None:
+        return None
+    end, is64 = kind
+    try:
+        ncmds, sizeofcmds = struct.unpack_from(end + "II", data, off + 16)
+        p, stop = off + (32 if is64 else 28), off + (32 if is64 else 28) + sizeofcmds
+        cryptid = 0
+        for _ in range(ncmds):
+            if p + 8 > stop:
+                break
+            cmd, size = struct.unpack_from(end + "II", data, p)
+            if size < 8:
+                break
+            if cmd in (_LC_ENCRYPTION_INFO, _LC_ENCRYPTION_INFO_64):
+                cryptid = max(cryptid, struct.unpack_from(end + "I", data, p + 16)[0])
+            p += size
+        return cryptid
+    except struct.error:
+        return None
+
+
+def macho_encryption(data: bytes) -> list[int] | None:
+    """cryptid of each Mach-O slice (0 = plain), or None if `data` is not Mach-O.
+
+    App Store downloads are FairPlay-encrypted (cryptid 1): their code and
+    strings are ciphertext, so a string scan finding nothing proves nothing.
+    """
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):  # fat / fat64, big-endian
+        is64 = data[3] == 0xBF
+        try:
+            n = struct.unpack_from(">I", data, 4)[0]
+            if not 0 < n <= 32:  # also rejects Java .class files (same magic)
+                return None
+            out = []
+            for i in range(n):
+                if is64:
+                    off, size = struct.unpack_from(">QQ", data, 8 + 32 * i + 8)
+                else:
+                    off, size = struct.unpack_from(">II", data, 8 + 20 * i + 8)
+                cid = _macho_cryptid(data, off) if off + size <= len(data) else None
+                if cid is None:
+                    return None
+                out.append(cid)
+            return out
+        except struct.error:
+            return None
+    cid = _macho_cryptid(data, 0)
+    return None if cid is None else [cid]
+
+
+# --------------------------------------------------------------------------
+# Dex bytecode: resolve Cipher.getInstance("...") arguments (M3)
+# --------------------------------------------------------------------------
+# Size in 16-bit code units of each Dalvik opcode (payload pseudo-ops handled separately).
+_DEX_SIZE = [1] * 256
+for _ops, _n in (((0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1F, 0x20, 0x22, 0x23, 0x29,
+                   0xFE, 0xFF), 2),
+                 ((0x03, 0x06, 0x09, 0x14, 0x17, 0x1B, 0x24, 0x25, 0x26, 0x2A, 0x2B, 0x2C, 0xFC, 0xFD), 3),
+                 ((0x18,), 5), ((0xFA, 0xFB), 4)):
+    for _o in _ops:
+        _DEX_SIZE[_o] = _n
+for _lo, _hi, _n in ((0x2D, 0x3D, 2), (0x44, 0x6D, 2), (0x6E, 0x72, 3), (0x74, 0x78, 3), (0x90, 0xAF, 2),
+                     (0xD0, 0xE2, 2)):
+    for _o in range(_lo, _hi + 1):
+        _DEX_SIZE[_o] = _n
+# Opcodes that overwrite vAA (high byte of first unit) or vA (its low nibble).
+_DEX_DEST_AA = {0x02, 0x05, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+                0x1C, 0x1F, 0x22, *range(0x2D, 0x32), *range(0x44, 0x4B), *range(0x60, 0x67),
+                *range(0x90, 0xB0), *range(0xD8, 0xE3), 0xFE, 0xFF}
+_DEX_DEST_A = {0x01, 0x04, 0x07, 0x12, 0x20, 0x21, 0x23, *range(0x52, 0x59), *range(0x7B, 0x90),
+               *range(0xB0, 0xD8)}
+
+
+def _dex_payload_units(u, i) -> int:
+    ident = u[i]
+    if ident == 0x0100:  # packed-switch-payload
+        return u[i + 1] * 2 + 4
+    if ident == 0x0200:  # sparse-switch-payload
+        return u[i + 1] * 4 + 2
+    if ident == 0x0300:  # fill-array-data-payload
+        width, size = u[i + 1], u[i + 2] | (u[i + 3] << 16)
+        return (size * width + 1) // 2 + 4
+    return 1
+
+
+def dex_cipher_calls(data: bytes) -> list[tuple[str | None, str]] | None:
+    """Every Cipher.getInstance call site in a .dex: (transformation or None, "Lclass;->method").
+
+    The transformation is resolved when a const-string reaches the first
+    argument register within the method by a straight-line walk; otherwise
+    None (built at runtime, read from a field, passed in). Returns None if
+    `data` is not a parseable dex.
+    """
+    strings = dex_strings(data)
+    if strings is None:
+        return None
+    try:
+        h = struct.unpack_from("<8I", data, 0x40)  # type_ids, proto_ids, field_ids, method_ids (size, off)
+        n_types, types_off, n_methods, methods_off = h[0], h[1], h[6], h[7]
+        n_classes, classes_off = struct.unpack_from("<II", data, 0x60)
+        types = struct.unpack_from(f"<{n_types}I", data, types_off) if n_types else ()
+        sd = lambda i: strings[i].decode("utf-8", "replace") if i < len(strings) else "?"
+        td = lambda i: sd(types[i]) if i < len(types) else "?"
+        mids = [struct.unpack_from("<HHI", data, methods_off + 8 * i) for i in range(n_methods)]
+        targets = {i for i, (c, _, n) in enumerate(mids)
+                   if td(c) == "Ljavax/crypto/Cipher;" and sd(n) == "getInstance"}
+        if not targets:
+            return []
+        out = []
+        for ci in range(n_classes):
+            cls_idx, _, _, _, _, _, cdata_off, _ = struct.unpack_from("<8I", data, classes_off + 32 * ci)
+            if not cdata_off:
+                continue
+            p = cdata_off
+            sizes = []
+            for _ in range(4):
+                v, p = _uleb128(data, p)
+                sizes.append(v)
+            for _ in range(sizes[0] + sizes[1]):  # fields
+                _, p = _uleb128(data, p)
+                _, p = _uleb128(data, p)
+            for count in (sizes[2], sizes[3]):  # direct, then virtual methods
+                midx = 0
+                for _ in range(count):
+                    d, p = _uleb128(data, p)
+                    _, p = _uleb128(data, p)
+                    code_off, p = _uleb128(data, p)
+                    midx += d
+                    if code_off:
+                        where = f"{td(cls_idx)}->{sd(mids[midx][2]) if midx < len(mids) else '?'}"
+                        out += [(t, where) for t in _walk_code(data, code_off, targets, sd)]
+        return out
+    except (struct.error, IndexError, ValueError):
+        return None
+
+
+def _walk_code(data, code_off, targets, sd):
+    n_units = struct.unpack_from("<I", data, code_off + 12)[0]
+    u = struct.unpack_from(f"<{n_units}H", data, code_off + 16)
+    regs: dict[int, str] = {}
+    i = 0
+    while i < n_units:
+        op, hi = u[i] & 0xFF, u[i] >> 8
+        if op == 0x00 and hi:  # payload pseudo-instruction
+            i += _dex_payload_units(u, i)
+            continue
+        if op == 0x1A:
+            regs[hi] = sd(u[i + 1])
+        elif op == 0x1B:
+            regs[hi] = sd(u[i + 1] | (u[i + 2] << 16))
+        elif op == 0x07:  # move-object vA, vB
+            a, b = hi & 0xF, hi >> 4
+            if b in regs:
+                regs[a] = regs[b]
+            else:
+                regs.pop(a, None)
+        elif op in (0x71, 0x77) and u[i + 1] in targets:  # invoke-static[/range] Cipher.getInstance
+            first = (u[i + 2] & 0xF) if op == 0x71 else u[i + 2]
+            yield regs.get(first)
+        elif op in _DEX_DEST_AA:
+            regs.pop(hi, None)
+        elif op in _DEX_DEST_A:
+            regs.pop(hi & 0xF, None)
+        i += _DEX_SIZE[op]
+
+
+_SYM_LEGACY = {"DES", "DESEDE", "TRIPLEDES", "3DES", "RC2", "RC4", "ARC4", "ARCFOUR", "BLOWFISH"}
+
+
+def classify_transformation(t: str | None) -> tuple[str, str]:
+    """(check suffix, status) for one Cipher.getInstance argument."""
+    if t is None:
+        return "unresolved", INFO
+    parts = [x.strip().upper() for x in t.split("/")]
+    alg, mode = parts[0], parts[1] if len(parts) > 1 else ""
+    pad = parts[2] if len(parts) > 2 else ""
+    if (alg.startswith("PBEWITH") and "DES" in alg) or alg in _SYM_LEGACY:
+        return "legacy", FAIL
+    if alg == "RSA":
+        if pad == "NOPADDING":
+            return "rsa_nopad", FAIL
+        if "OAEP" in pad:
+            return "strong", PASS
+        return "rsa_pkcs1", WARN  # "RSA" alone defaults to PKCS#1 v1.5 on Android
+    if alg.startswith("AES") or alg in ("CAMELLIA", "ARIA", "SM4"):  # AES, AES_128, AES_256
+        if not mode:
+            return "aes_default", FAIL  # provider default is ECB
+        if mode == "ECB":
+            return "ecb", FAIL
+        if mode in ("GCM", "CCM", "GCM-SIV", "SIV"):
+            return "strong", PASS
+        return "unauthenticated", INFO
+    if alg in ("CHACHA20-POLY1305", "XCHACHA20-POLY1305") or (alg == "CHACHA20" and mode == "POLY1305"):
+        return "strong", PASS
+    return "other", INFO
+
+
+_CIPHER_CALL_TEXT = {
+    "aes_default": ("Cipher.getInstance with no mode (provider default is ECB)",
+                    "Name the mode explicitly: AES/GCM/NoPadding."),
+    "ecb": ("Cipher.getInstance with ECB mode", "Use AES/GCM/NoPadding with a unique IV per message."),
+    "legacy": ("Cipher.getInstance with a legacy cipher (DES/3DES/RC4/Blowfish)", "Use AES-GCM."),
+    "rsa_nopad": ("Cipher.getInstance with textbook RSA (NoPadding)", "Use RSA/ECB/OAEPWithSHA-256AndMGF1Padding."),
+    "rsa_pkcs1": ("Cipher.getInstance with RSA PKCS#1 v1.5 encryption padding (Bleichenbacher-prone)",
+                  "Use RSA/ECB/OAEPWithSHA-256AndMGF1Padding."),
+    "unauthenticated": ("Cipher.getInstance with an unauthenticated mode (CBC/CTR/CFB/OFB)",
+                        "Prefer AES/GCM/NoPadding, or verify an HMAC covers IV and ciphertext."),
+    "other": ("Cipher.getInstance with an unclassified transformation", "Review manually."),
+    "unresolved": ("Cipher.getInstance with a non-constant transformation (not resolved statically)",
+                   "Review these call sites manually."),
+    "strong": ("Cipher.getInstance with authenticated (GCM/CCM/ChaCha20-Poly1305) or RSA-OAEP transformations", ""),
+}
+
+
+def cipher_call_findings(calls: list[tuple[str | None, str]]) -> list[Finding]:
+    groups: dict[str, list[tuple[str | None, str]]] = {}
+    status_of: dict[str, str] = {}
+    for t, where in calls:
+        key, status_of_t = classify_transformation(t)
+        groups.setdefault(key, []).append((t, where))
+        status_of[key] = status_of_t
+    out = []
+    for key, items in sorted(groups.items(), key=lambda kv: (-SEVERITY_ORDER[status_of[kv[0]]], kv[0])):
+        status = status_of[key]
+        desc, fix = _CIPHER_CALL_TEXT[key]
+        values = sorted({t for t, _ in items if t is not None})
+        sites = sorted({w for _, w in items})
+        detail = (f"{desc}: {len(items)} call site(s)"
+                  + (f", {values[:5]}" if values else "")
+                  + f" in {', '.join(sites[:3])}{'...' if len(sites) > 3 else ''}")
+        out.append(Finding(f"code.cipher.{key}", status, detail, fix))
+    return out
+
+
 # Rules whose match is itself a credential: samples are passed through redact().
 SECRET_RULES = {"aws_key"}
 
@@ -793,7 +1042,25 @@ def audit_apk(path):
             res.add("apk.nsc", INFO, "No Network Security Config found (no certificate pinning configured)",
                     "Consider a Network Security Config with pinning for your own API domains.")
         blobs = _zip_blobs(z, lambda n: n.endswith(SCAN_EXT) and not n.startswith("META-INF/"), res)
-    res.findings.extend(scan_bytes(blobs))
+    findings = scan_bytes(blobs)
+    calls, parsed, failed = [], 0, []
+    for name, data in blobs.items():
+        if name.endswith(".dex"):
+            got = dex_cipher_calls(data)
+            if got is None:
+                failed.append(name)
+            else:
+                parsed += 1
+                calls += got
+    if parsed:
+        # The resolved call sites supersede the bare-"AES" string heuristic.
+        findings = [f for f in findings if f.check != "code.aes_default"]
+        findings += cipher_call_findings(calls) or [
+            Finding("code.cipher", PASS, f"No Cipher.getInstance calls in {parsed} dex file(s)")]
+    if failed:
+        res.add("code.cipher", INCONCLUSIVE, f"Could not parse bytecode of {', '.join(failed[:3])}"
+                f"{'...' if len(failed) > 3 else ''}; Cipher.getInstance calls there were not resolved")
+    res.findings.extend(findings)
     return res
 
 
@@ -846,7 +1113,20 @@ def audit_ipa(path):
         exe = info.get("CFBundleExecutable")
         exe_path = f"{app_dir}/{exe}" if exe else None
         blobs = _zip_blobs(z, lambda n: n.startswith(app_dir + "/") and (n == exe_path or n.endswith(SCAN_EXT)), res)
-    res.findings.extend(scan_bytes(blobs))
+    encrypted = [n for n, d in blobs.items() if any(macho_encryption(d) or [])]
+    for n in encrypted:  # ciphertext: scanning it only produces noise or a false clean
+        del blobs[n]
+    findings = scan_bytes(blobs)
+    if encrypted:
+        res.add("ipa.fairplay", INCONCLUSIVE,
+                f"FairPlay-encrypted binary (cryptid != 0): {', '.join(encrypted)}; its code and strings are "
+                "ciphertext and were not scanned, so the binary scan says nothing about them",
+                "Audit the build before App Store encryption (Xcode archive / ad-hoc or enterprise export).")
+        findings = [Finding(f.check, INCONCLUSIVE, f.detail + " (excluding the encrypted binary)", f.fix)
+                    if f.check == "code.scan" else f for f in findings]
+    elif exe_path in blobs and macho_encryption(blobs[exe_path]) is not None:
+        res.add("ipa.fairplay", PASS, "Main binary is not FairPlay-encrypted; string scan is meaningful")
+    res.findings.extend(findings)
     return res
 
 

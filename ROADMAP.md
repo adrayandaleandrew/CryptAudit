@@ -15,13 +15,13 @@ implemented **and** has tests, then update the progress table.
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
-| 1 | Free passive wins | none | 0 / 16 |
+| 1 | Free passive wins | none | 2 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **5 / 79** |
+| **Total** | | | **7 / 79** |
 
 ---
 
@@ -39,8 +39,9 @@ Makes every later check cheaper and safer to add.
 ## Phase 1: Free passive wins (stdlib + `cryptography`, existing optional androguard)
 
 ### Mobile correctness fixes
-- [ ] ⭐ **M5** FairPlay detection: `cryptid != 0` in `LC_ENCRYPTION_INFO(_64)` → report "binary encrypted, scan unreliable" instead of a false clean · passive · FP Low · Pri High
-- [ ] ⭐ **M3** Resolve `Cipher.getInstance` arguments (androguard xrefs): bare `AES`/`/ECB/` FAIL, `RSA/ECB/PKCS1Padding` WARN, `/GCM/NoPadding` PASS; replaces the bare "AES" string rule · passive · FP Low · Pri High
+- [x] ⭐ **M5** FairPlay detection: `cryptid != 0` in `LC_ENCRYPTION_INFO(_64)` → report "binary encrypted, scan unreliable" instead of a false clean · passive · FP Low · Pri High
+- [x] ⭐ **M3** Resolve `Cipher.getInstance` arguments (androguard xrefs): bare `AES`/`/ECB/` FAIL, `RSA/ECB/PKCS1Padding` WARN, `/GCM/NoPadding` PASS; replaces the bare "AES" string rule · passive · FP Low · Pri High
+  - Done with a stdlib dex bytecode walker (const-string → invoke-static, straight-line per method) instead of androguard; call sites match androguard's xrefs on the dev APK (14/14). Inter-procedural args stay "unresolved".
 - [ ] ⭐ **M1** Full Network Security Config parse: cleartext (base/per-domain), user CAs outside debug-overrides, minSdk ≤23 default trust, `overridePins`, expired/single pins, CT and ECH settings · passive · FP Low · Pri High
 - [ ] **M6** APK signing: v1-only with minSdk ≤25 (Janus), signer RSA <2048, SHA1/MD5 signature, Android debug cert · passive · FP Low · Pri High
 - [ ] **M11** Run ATS check on every `Frameworks/*` and `PlugIns/*.appex` Info.plist; `NSPinnedDomains` · passive · FP Low · Pri Med
