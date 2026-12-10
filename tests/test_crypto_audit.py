@@ -4,6 +4,7 @@ import http.server
 import io
 import ipaddress
 import base64
+import hashlib
 import json
 import os
 import plistlib
@@ -2211,7 +2212,12 @@ def _name(cn, o=None, ou=None):
 def issue(subject, key, issuer_name, issuer_key, nb, na, ca=False, san=False):
     b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer_name).public_key(key.public_key())
          .serial_number(x509.random_serial_number()).not_valid_before(nb).not_valid_after(na)
-         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True)
+         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+         .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), False)
+         .add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False, key_encipherment=False,
+                                      data_encipherment=False, key_agreement=False, key_cert_sign=ca, crl_sign=ca,
+                                      encipher_only=False, decipher_only=False), True))
     if san:
         b = b.add_extension(x509.SubjectAlternativeName([
             x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address(HOST))]), False)
@@ -3505,3 +3511,311 @@ def test_cli_dns_and_targets_file(monkeypatch, tmp_path):
     t = tmp_path / "t.txt"
     t.write_text(f"dns {ZONE}\n")
     assert ca.parse_targets(str(t)) == [("dns", ZONE)]
+
+
+# ---------------- Phase 3 email: D9 SPF/DMARC, D7 TLS-RPT, D3 MTA-STS, D5 DKIM, D4 SMTP, D8 DANE ----------------
+DOM = "example.test"
+
+
+def txt(name, *values):
+    quoted = [" ".join(f'"{v[i:i + 200]}"' for i in range(0, len(v), 200)) for v in values]
+    return {(name, "TXT"): ca.DnsAnswer("ok", rrset(name, "TXT", *quoted))}
+
+
+def email_result(monkeypatch, zone, fn, *args):
+    fake_dns(monkeypatch, zone)
+    r = ca.TargetResult("email", DOM)
+    fn(r, *args)
+    return r
+
+
+@pytest.mark.parametrize("spf,expected", [
+    ("v=spf1 mx -all", ca.PASS),
+    ("v=spf1 include:_spf.example.test ~all", ca.PASS),
+    ("v=spf1 +all", ca.FAIL),
+    ("v=spf1 a mx ?all", ca.WARN),
+    ("v=spf1 mx", ca.WARN),                         # no all, no redirect: neutral
+    ("v=spf1 redirect=_spf.example.test", ca.PASS),
+    (None, ca.WARN),
+])
+def test_spf(monkeypatch, spf, expected):
+    zone = {**(txt(DOM, spf) if spf else {}), **txt("_spf.example.test", "v=spf1 ip4:192.0.2.0/24 -all"),
+            **txt(f"_dmarc.{DOM}", "v=DMARC1; p=reject")}
+    assert statuses(email_result(monkeypatch, zone, ca.analyze_spf_dmarc, DOM))["email.spf"] == expected
+
+
+def test_spf_lookup_limit_and_duplicates(monkeypatch):
+    zone = {**txt(DOM, "v=spf1 " + " ".join(f"include:i{n}.test" for n in range(6)) + " -all")}
+    for n in range(6):
+        zone.update(txt(f"i{n}.test", "v=spf1 a mx -all"))            # 6 + 12 = 18 lookups
+    r = email_result(monkeypatch, zone, ca.analyze_spf_dmarc, DOM)
+    assert statuses(r)["email.spf"] == ca.FAIL and "18 DNS lookups" in r.findings[0].detail
+    r = email_result(monkeypatch, txt(DOM, "v=spf1 -all", "v=spf1 mx -all"), ca.analyze_spf_dmarc, DOM)
+    assert statuses(r)["email.spf"] == ca.FAIL and "2 SPF records" in r.findings[0].detail
+    r = email_result(monkeypatch, txt(DOM, "v=spf1 ptr -all"), ca.analyze_spf_dmarc, DOM)
+    assert statuses(r)["email.spf.ptr"] == ca.INFO
+
+
+@pytest.mark.parametrize("dmarc,expected", [
+    (["v=DMARC1; p=reject; rua=mailto:d@example.test"], {"email.dmarc": ca.PASS}),
+    (["v=DMARC1; p=none"], {"email.dmarc": ca.WARN}),
+    (["v=DMARC1; rua=mailto:x@example.test"], {"email.dmarc": ca.FAIL}),
+    (["v=DMARC1; p=reject", "v=DMARC1; p=none"], {"email.dmarc": ca.FAIL}),
+    (["v=DMARC1; p=quarantine; pct=25; sp=none"], {"email.dmarc": ca.PASS, "email.dmarc.pct": ca.INFO,
+                                                   "email.dmarc.sp": ca.INFO}),
+    ([], {"email.dmarc": ca.WARN}),
+])
+def test_dmarc(monkeypatch, dmarc, expected):
+    zone = {**txt(DOM, "v=spf1 -all"), **(txt(f"_dmarc.{DOM}", *dmarc) if dmarc else {})}
+    s = statuses(email_result(monkeypatch, zone, ca.analyze_spf_dmarc, DOM))
+    assert {k: v for k, v in s.items() if k.startswith("email.dmarc")} == expected
+
+
+@pytest.mark.parametrize("rec,expected", [
+    ("v=TLSRPTv1; rua=mailto:tls@example.test,https://r.example.test/x", ca.PASS),
+    ("v=TLSRPTv1; rua=tls@example.test", ca.WARN),
+    ("v=TLSRPTv1;", ca.WARN),
+    (None, ca.INFO),
+])
+def test_tlsrpt(monkeypatch, rec, expected):
+    zone = txt(f"_smtp._tls.{DOM}", rec) if rec else {}
+    assert statuses(email_result(monkeypatch, zone, ca.analyze_tlsrpt, DOM)) == {"email.tlsrpt": expected}
+
+
+@pytest.mark.parametrize("host,patterns,ok", [
+    ("mx1.example.test", ["mx1.example.test"], True), ("mx1.example.test", ["*.example.test"], True),
+    ("a.mx1.example.test", ["*.example.test"], False), ("example.test", ["*.example.test"], False),
+    ("mx1.example.test", ["mx2.example.test"], False),
+])
+def test_mta_sts_matches(host, patterns, ok):
+    assert ca.mta_sts_matches(host, patterns) is ok
+
+
+STS_REC = txt(f"_mta-sts.{DOM}", "v=STSv1; id=20261210")
+
+
+def mta_sts(monkeypatch, policy=None, exc=None, status=200, mx=("mx1.example.test",)):
+    spec = exc if exc else (status, "Content-Type: text/plain\n", policy or "")
+    _fake_http(monkeypatch, https=(404, ""), paths={"/.well-known/mta-sts.txt": spec})
+    return email_result(monkeypatch, STS_REC, ca.analyze_mta_sts, DOM, list(mx))
+
+
+def test_mta_sts_enforce(monkeypatch):
+    r = mta_sts(monkeypatch, "version: STSv1\nmode: enforce\nmx: *.example.test\nmax_age: 1209600\n")
+    assert statuses(r) == {"email.mta_sts": ca.PASS}
+
+
+def test_mta_sts_problems(monkeypatch):
+    s = statuses(mta_sts(monkeypatch, "version: STSv1\nmode: enforce\nmx: mx9.example.test\nmax_age: 3600\n"))
+    assert s == {"email.mta_sts.mx": ca.FAIL, "email.mta_sts": ca.PASS, "email.mta_sts.max_age": ca.WARN}
+    s = statuses(mta_sts(monkeypatch, "version: STSv1\nmode: testing\nmx: mx9.example.test\nmax_age: 604800\n"))
+    assert s == {"email.mta_sts.mx": ca.WARN, "email.mta_sts": ca.WARN}
+    assert statuses(mta_sts(monkeypatch, "mode: enforce\n")) == {"email.mta_sts": ca.FAIL}      # malformed
+    assert statuses(mta_sts(monkeypatch, status=301)) == {"email.mta_sts": ca.FAIL}
+    e = ssl.SSLCertVerificationError("bad cert")
+    e.verify_message = "certificate has expired"
+    r = mta_sts(monkeypatch, exc=e)
+    assert statuses(r) == {"email.mta_sts": ca.FAIL} and "certificate has expired" in r.findings[0].detail
+    assert statuses(mta_sts(monkeypatch, exc=ConnectionRefusedError("refused"))) == {"email.mta_sts": ca.FAIL}
+
+
+def test_mta_sts_absent(monkeypatch):
+    r = ca.TargetResult("email", DOM)
+    fake_dns(monkeypatch, {})
+    ca.analyze_mta_sts(r, DOM, ["mx1.example.test"])
+    assert statuses(r) == {"email.mta_sts": ca.INFO}
+
+
+def dkim_txt(key=None, extra=""):
+    if key is None:
+        return f"v=DKIM1; k=rsa; p={extra}"
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        return f"v=DKIM1; k=ed25519; p={base64.b64encode(raw).decode()}{extra}"
+    pub = key if isinstance(key, rsa.RSAPublicKey) else key.public_key()
+    der = pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return f"v=DKIM1; k=rsa; p={base64.b64encode(der).decode()}{extra}"
+
+
+@pytest.mark.parametrize("record,status,text", [
+    (dkim_txt(rsa.generate_private_key(65537, 2048)), ca.PASS, "RSA 2048"),
+    (dkim_txt(rsa.generate_private_key(65537, 1024)), ca.WARN, "RSA 1024"),
+    (dkim_txt(rsa.RSAPublicNumbers(65537, (1 << 511) | 0x1234567).public_key()), ca.FAIL, "RSA 512"),  # can't generate <1024
+    (dkim_txt(ed25519.Ed25519PrivateKey.generate()), ca.PASS, "Ed25519"),
+    (dkim_txt(None), ca.INFO, "revoked"),
+    ("v=DKIM1; p=!!!notbase64", ca.FAIL, "base64"),
+])
+def test_dkim_key_strength(record, status, text):
+    st, detail, _ = ca.dkim_key_strength(record)
+    assert st == status and text in detail
+
+
+def test_dkim_selectors_and_guessing(monkeypatch):
+    monkeypatch.setattr(ca, "DKIM_DELAY", 0)
+    k = rsa.generate_private_key(65537, 2048)
+    zone = {**txt(f"selector1._domainkey.{DOM}", dkim_txt(k, "; h=sha1; t=y")),
+            **txt(f"mine._domainkey.{DOM}", dkim_txt(k))}
+    s = statuses(email_result(monkeypatch, zone, ca.analyze_dkim, DOM, ["mine", "gone"], True))
+    assert s == {"email.dkim.mine": ca.PASS, "email.dkim.gone": ca.WARN, "email.dkim.selector1": ca.PASS,
+                 "email.dkim.selector1.hash": ca.WARN, "email.dkim.selector1.testing": ca.INFO}
+    r = email_result(monkeypatch, {}, ca.analyze_dkim, DOM, [], True)
+    assert statuses(r) == {"email.dkim": ca.INCONCLUSIVE} and f"among {len(ca.DKIM_GUESSES)} selector" in \
+        r.findings[0].detail
+    r = email_result(monkeypatch, zone, ca.analyze_dkim, DOM, [], False)   # --no-dkim-guess, no selectors
+    assert statuses(r) == {"email.dkim": ca.SKIP}
+
+
+class FakeSMTP:
+    """Minimal ESMTP responder with STARTTLS; records every command it receives."""
+
+    def __init__(self, ctx, starttls=True):
+        self.ctx, self.starttls, self.commands = ctx, starttls, []
+        self.srv = socket.create_server((HOST, 0))
+        self.srv.settimeout(0.2)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                continue
+            try:
+                self.handle(conn)
+            except (OSError, ssl.SSLError):
+                pass
+        self.srv.close()
+
+    def handle(self, conn):
+        conn.settimeout(5)
+        tls = False
+        f = conn.makefile("rb")
+        conn.sendall(b"220 fake ESMTP\r\n")
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            cmd = line.strip().decode()
+            self.commands.append(cmd)
+            u = cmd.upper()
+            if u.startswith(("EHLO", "HELO")):
+                conn.sendall(b"250-fake\r\n" + (b"250-STARTTLS\r\n" if self.starttls and not tls else b"")
+                             + b"250 SIZE 1000\r\n")
+            elif u == "STARTTLS":
+                conn.sendall(b"220 go ahead\r\n")
+                conn = self.ctx.wrap_socket(conn, server_side=True)
+                f, tls = conn.makefile("rb"), True
+            elif u == "QUIT":
+                conn.sendall(b"221 bye\r\n")
+                conn.close()
+                return
+            else:
+                conn.sendall(b"502 not implemented\r\n")
+
+
+@pytest.fixture
+def smtp_server(tmp_path, monkeypatch):
+    servers = []
+
+    def make(starttls=True, chain=(PKI.leaf, PKI.inter), key=PKI.leaf_key):
+        pem = tmp_path / f"c{len(servers)}.pem"
+        pem.write_bytes(b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain))
+        kp = tmp_path / f"k{len(servers)}.pem"
+        kp.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(pem), str(kp))
+        srv = FakeSMTP(ctx, starttls)
+        servers.append(srv)
+        monkeypatch.setattr(ca, "SMTP_PORT", srv.port)
+        return srv
+
+    yield make
+    for s in servers:
+        s.stop.set()
+
+
+@pytest.fixture
+def pki_root(tmp_path):
+    p = tmp_path / "root.pem"
+    p.write_bytes(PKI.root.public_bytes(serialization.Encoding.PEM))
+    return str(p)
+
+
+def tlsa(host, *records):
+    return {(f"_25._tcp.{host}", "TLSA"): ca.DnsAnswer("ok", rrset(f"_25._tcp.{host}", "TLSA", *records))}
+
+
+def spki_sha256(cert):
+    return hashlib.sha256(cert.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+
+
+def test_smtp_starttls_verified_with_dane(monkeypatch, smtp_server, pki_root):
+    srv = smtp_server()
+    zone = tlsa(HOST, f"3 1 1 {spki_sha256(PKI.leaf)}", f"2 0 1 {hashlib.sha256(PKI.inter.public_bytes(serialization.Encoding.DER)).hexdigest()}")
+    r = email_result(monkeypatch, zone, ca.check_mx_tls, DOM, [HOST], pki_root)
+    s = statuses(r)
+    assert s[f"email.smtp.{HOST}"] == ca.PASS and f"email.smtp.{HOST}.cert" not in s
+    assert s[f"email.dane.{HOST}"] == ca.PASS
+    assert not any(c.upper().startswith(("MAIL", "RCPT", "DATA")) for c in srv.commands)
+    assert [c.split()[0].upper() for c in srv.commands] == ["EHLO", "STARTTLS", "EHLO", "QUIT"]
+
+
+def test_smtp_untrusted_cert_and_dane_mismatch(monkeypatch, smtp_server):
+    smtp_server()
+    other = make_pki()
+    r = email_result(monkeypatch, tlsa(HOST, f"3 1 1 {spki_sha256(other.leaf)}", "1 1 1 " + "00" * 32),
+                     ca.check_mx_tls, DOM, [HOST])
+    s = statuses(r)
+    assert s[f"email.smtp.{HOST}"] == ca.PASS and s[f"email.smtp.{HOST}.cert"] == ca.WARN
+    assert s[f"email.dane.{HOST}"] == ca.FAIL and s[f"email.dane.{HOST}.usage"] == ca.WARN
+
+
+def test_smtp_no_starttls(monkeypatch, smtp_server):
+    smtp_server(starttls=False)
+    s = statuses(email_result(monkeypatch, {}, ca.check_mx_tls, DOM, [HOST]))
+    assert s == {f"email.smtp.{HOST}": ca.FAIL}
+
+
+def test_smtp_old_tls_and_hosted_label(monkeypatch):
+    monkeypatch.setattr(ca, "_smtp_tls", lambda host, ctx: ("TLSv1", ("ECDHE-RSA-AES128-SHA", "TLSv1", 128),
+                                                            PKI.leaf.public_bytes(serialization.Encoding.DER), []))
+    r = email_result(monkeypatch, {}, ca.check_mx_tls, DOM, ["aspmx.l.google.com"])
+    assert statuses(r) == {"email.smtp.aspmx.l.google.com": ca.FAIL} and "hosted by Google" in r.findings[0].detail
+
+
+def test_smtp_unreachable_is_inconclusive(monkeypatch):
+    def boom(host, ctx):
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(ca, "_smtp_tls", boom)
+    s = statuses(email_result(monkeypatch, {}, ca.check_mx_tls, DOM, ["mx1.example.test"]))
+    assert s == {"email.smtp.mx1.example.test": ca.INCONCLUSIVE, "email.smtp": ca.INCONCLUSIVE}
+
+
+def test_audit_email(monkeypatch):
+    monkeypatch.setattr(ca, "DKIM_DELAY", 0)
+    zone = {(DOM, "MX"): ca.DnsAnswer("ok", rrset(DOM, "MX", "10 mx1.example.test.")),
+            **txt(DOM, "v=spf1 mx -all"), **txt(f"_dmarc.{DOM}", "v=DMARC1; p=reject")}
+    fake_dns(monkeypatch, zone)
+    r = ca.audit_email(DOM, smtp=False, dkim_guess=False)
+    s = statuses(r)
+    assert s["email.mx"] == ca.INFO and s["email.spf"] == ca.PASS and s["email.dmarc"] == ca.PASS
+    assert s["email.smtp"] == ca.SKIP and s["email.mta_sts"] == ca.INFO and s["email.tlsrpt"] == ca.INFO
+    fake_dns(monkeypatch, {(DOM, "MX"): ca.DnsAnswer("ok", rrset(DOM, "MX", "0 .")), **txt(DOM, "v=spf1 -all")})
+    s = statuses(ca.audit_email(DOM, dkim_guess=False))
+    assert "null MX" in ca.audit_email(DOM, dkim_guess=False).findings[0].detail
+    assert "email.smtp" not in s and "email.mta_sts" not in s
+    assert s["email.dkim"] == ca.INFO   # null MX + "v=spf1 -all": parked domain, DKIM not looked for
+    monkeypatch.setattr(ca, "dns", None)
+    assert statuses(ca.audit_email(DOM)) == {"email.lookup": ca.SKIP}
+
+
+def test_cli_email(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ca, "audit_email", lambda d, p, sels, guess, smtp: seen.update(d=d, sels=sels, guess=guess,
+                                                                                    smtp=smtp) or ca.TargetResult("email", d))
+    ca.main(["--email", DOM, "--dkim-selector", "s1", "--no-dkim-guess", "--no-smtp", "--no-color"])
+    assert seen == {"d": DOM, "sels": ["s1"], "guess": False, "smtp": False}

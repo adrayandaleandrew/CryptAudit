@@ -48,6 +48,7 @@ ipa  builds/MyApp.ipa
 |---|---|
 | `--site HOST[:PORT]` | Audit a TLS endpoint (repeatable). IPv6 as `[addr]:port`. |
 | `--dns DOMAIN` | DNS checks for a domain (repeatable; needs dnspython): DNSSEC, CAA, HTTPS record and ECH. Read-only queries through the system resolver. Also `dns domain` lines in `--targets`. |
+| `--email DOMAIN` | Email security checks for a domain (repeatable; needs dnspython). Connects to the domain's own MX hosts on port 25 for EHLO/STARTTLS/QUIT only (never MAIL FROM); `--no-smtp` skips that. `--dkim-selector SEL` adds selectors (tried first); `--no-dkim-guess` turns off the capped list of common selector names (≤ 10 queries/s). Also `email domain` lines in `--targets`. |
 | `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). `--apk` also takes `.aab` bundles and split-APK sets (`.apks`, `.xapk`, zipped splits). |
 | `--targets FILE` | Read targets from a file (format above). |
 | `--cafile FILE` | CA bundle for an internal CA. |
@@ -127,6 +128,37 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
   - **INFO:** no CAA record, so any CA may issue; also a missing `iodef` contact.
   - **WARN:** an unknown critical tag, which makes compliant CAs refuse to issue.
 - **HTTPS record and ECH:** whether an HTTPS (SVCB) record exists and its ALPN, plus any published Encrypted Client Hello config (KEM, cipher suites, public name). All INFO.
+
+### Email (`--email`)
+
+- **SPF:**
+  - **FAIL:** `+all`, more than one SPF record, or more than 10 DNS lookups (counted through includes and redirects).
+  - **WARN:** missing, or neutral (`?all`, or no `all` at all).
+  - **INFO:** uses `ptr`.
+- **DMARC:**
+  - **FAIL:** an invalid `p=`, or more than one record.
+  - **WARN:** missing, or `p=none`.
+  - **INFO:** `pct` under 100, or `sp=none`.
+- **DKIM:** selectors from `--dkim-selector`, then common names.
+  - **FAIL:** RSA under 1024 bits, or a malformed key.
+  - **WARN:** RSA from 1024 up to 2048 bits (RFC 8301 says SHOULD be 2048), or `h=sha1` only.
+  - **PASS:** RSA 2048 or more, or Ed25519.
+  - **INFO:** an empty `p=` (revoked) or `t=y` (testing).
+  - **INCONCLUSIVE** if nothing is found, because random selectors (e.g. Amazon SES) can't be guessed. Domains with a null MX and `v=spf1 -all` aren't checked.
+- **MTA-STS:**
+  - **FAIL:** the policy is unreachable, served with an invalid certificate, redirected or malformed; or an MX isn't matched under `enforce`.
+  - **WARN:** mode `testing`/`none`, `max_age` under a day, or an MX not matched under `testing`.
+  - **INFO:** no MTA-STS at all.
+- **TLS-RPT:** a valid `rua` (mailto/https) is PASS; an invalid record is WARN; a missing one is INFO.
+- **MX STARTTLS** (port 25, each MX once; a second connection only after a certificate error):
+  - **FAIL:** no STARTTLS, or TLS 1.0/1.1.
+  - **WARN:** a certificate that doesn't verify.
+  - Google, Microsoft, Proofpoint and Mimecast MX hosts are labelled as reflecting the provider.
+  - **INCONCLUSIVE** when outbound port 25 is blocked.
+- **DANE (TLSA `_25._tcp.<mx>`):**
+  - **FAIL:** no record matches the presented certificate or chain.
+  - **WARN:** PKIX usages 0/1 (RFC 7672).
+  - The TLSA record's own DNSSEC status isn't verified.
 
 ### Android (`--apk`)
 

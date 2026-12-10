@@ -17,11 +17,11 @@ implemented **and** has tests, then update the progress table.
 | 0 | Foundation | none | 5 / 5 |
 | 1 | Free passive wins | none | 16 / 16 |
 | 2 | Raw TLS engine | none | 12 / 12 |
-| 3 | DNS and email | `dnspython` | 4 / 12 |
+| 3 | DNS and email | `dnspython` | 10 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **37 / 79** |
+| **Total** | | | **43 / 79** |
 
 ---
 
@@ -103,13 +103,17 @@ Makes every later check cheaper and safer to add.
   - Validates DS→DNSKEY→SOA with `dns.dnssec` (parent DS from the resolver; chain above not validated). RRSIG expiry WARN is relative: under min(3 days, ¼ of the signature's window). The research's flat 3 days fired on every online-signed zone (e.g. example.com's 2-day SOA signatures).
 - [x] **D2** DNSSEC algorithms, DS digest, NSEC3 (RFC 9905: RSASHA1 5/7 MUST NOT) · passive · FP Very low · Pri High
   - Severities from the IANA "Use for DNSSEC Signing/Delegation" columns (RFC 9904, 9905 checked 2026-12-10). NSEC3 > 100 iterations FAIL is from RFC 9276 Appendix A (informational). RSA < 2048 WARN is labelled a tool threshold.
-- [ ] **D3** MTA-STS: TXT record + policy file (mode, MX match, max_age) · passive · Pri High
-- [ ] **D4** MX STARTTLS grading on port 25 (EHLO/STARTTLS/QUIT, no mail sent; egress pre-check → inconclusive) · light active · Pri High
-- [ ] **D5** DKIM key strength (<1024 FAIL, 1024 WARN, Ed25519 PASS); user selectors first, small capped guess list, `--no-dkim-guess` · passive (light enumeration) · Pri High
+- [x] **D3** MTA-STS: TXT record + policy file (mode, MX match, max_age) · passive · Pri High
+- [x] **D4** MX STARTTLS grading on port 25 (EHLO/STARTTLS/QUIT, no mail sent; egress pre-check → inconclusive) · light active · Pri High
+  - No egress pre-check against a third-party MX (that would contact a host outside the target): if every MX times out, the result is INCONCLUSIVE with a port-25 note. First 5 MX hosts, sequential; a second connection only to grade TLS after a certificate error. `--no-smtp` skips it.
+- [x] **D5** DKIM key strength (<1024 FAIL, 1024 WARN, Ed25519 PASS); user selectors first, small capped guess list, `--no-dkim-guess` · passive (light enumeration) · Pri High
+  - 40 common selector names, 0.1 s apart. RSA 1025–2047 is WARN too (below RFC 8301's SHOULD 2048). Not read from `.eml` files yet.
 - [x] **D6** CAA records (issuers, iodef; cross-check with T3/D11) · passive · Pri Med
-- [ ] **D7** TLS-RPT · passive · Pri Med
-- [ ] **D8** DANE/TLSA for SMTP (and HTTPS) · passive · Pri Med/Low
-- [ ] **D9** SPF / DMARC policy · passive · Pri Med
+- [x] **D7** TLS-RPT · passive · Pri Med
+- [x] **D8** DANE/TLSA for SMTP (and HTTPS) · passive · Pri Med/Low
+  - SMTP only, compared against the chain from D4 (usage 3/1 → leaf, 2/0 → issuers). The TLSA record's DNSSEC status is not validated (the MX zone may differ from the audited domain). HTTPS TLSA not done.
+- [x] **D9** SPF / DMARC policy · passive · Pri Med
+  - Minimal dnspython parser (no `checkdmarc`). No organizational-domain fallback for DMARC on subdomains.
 - [x] **D10** HTTPS/SVCB record: ALPN, ECH config · passive · Pri Low
 - [ ] **D12** HSTS preload list status (hstspreload.org API; confirm endpoint) · passive (third-party) · Pri Med
 - [ ] **D13** security.txt, BIMI VMC · passive · Pri Low
