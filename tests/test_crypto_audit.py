@@ -2863,3 +2863,148 @@ def test_tls12_extensions_old_stack(canned):
 @pytest.mark.parametrize("reply", [alert(70), server_hello(exts=ca.ext(ca.EXT_VERSIONS, b"\x03\x04"))])
 def test_tls12_extensions_skipped_without_tls12(canned, reply):
     assert run_check(ca.check_tls12_extensions, canned(reply)) == {"tls.ext": ca.SKIP}
+
+
+# ---------------- T8 / T9: DHE parameters, named groups, PQ ----------------
+def tls_server(ctx):
+    """Serve handshakes with ctx on a free port until the test ends (returns (port, stop))."""
+    srv = socket.create_server((HOST, 0))
+    srv.settimeout(0.2)
+    stop = threading.Event()
+
+    def loop():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                conn.settimeout(3)
+                with ctx.wrap_socket(conn, server_side=True) as s:
+                    s.recv(1)
+            except (OSError, ssl.SSLError):
+                pass
+        srv.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1], stop
+
+
+@pytest.fixture
+def server_ctx(tmp_path):
+    stops = []
+
+    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None):
+        key = key or ec.generate_private_key(ec.SECP256R1())
+        crt, k = _write_pair(tmp_path, f"k{len(stops)}", key, make_cert(key, -1, 30))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, k)
+        if ciphers:
+            ctx.set_ciphers(ciphers)  # before DH params: @SECLEVEL=0 must be in force to load small groups
+        if groups:
+            ctx.set_groups(groups)
+        if dh:
+            pem = tmp_path / f"dh{len(stops)}.pem"
+            if not OPENSSL:
+                pytest.skip("openssl CLI needed to generate DH parameters")
+            subprocess.run([OPENSSL, "genpkey", "-genparam", "-algorithm", "DH", "-pkeyopt", f"group:{dh}",
+                            "-out", str(pem)], check=True, capture_output=True)
+            ctx.load_dh_params(str(pem))
+        if max_version:
+            ctx.maximum_version = max_version
+        port, stop = tls_server(ctx)
+        stops.append(stop)
+        return port
+
+    yield make
+    for s in stops:
+        s.set()
+
+
+needs_groups = pytest.mark.skipif(not hasattr(ssl.SSLContext, "set_groups") or "X25519MLKEM768" not in
+                                  ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).get_groups(),
+                                  reason="needs Python 3.15 with OpenSSL 3.5+")
+
+
+@needs_groups
+def test_groups_enumeration_hybrid(server_ctx):
+    port = server_ctx(groups="X25519MLKEM768:x25519:secp256r1")
+    r = ca.TargetResult("site", "x")
+    groups = ca.check_groups(r, HOST, port)
+    assert groups == [0x001D, 0x0017, 0x11EC]
+    s = statuses(r)
+    assert s["tls.groups"] == ca.INFO and s["pq.preference"] == ca.INFO and "tls.curves.legacy" not in s
+    assert "prefers X25519MLKEM768" in next(f.detail for f in r.findings if f.check == "pq.preference")
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, HOST, port, "no-openssl-needed", groups=groups)
+    assert statuses(r) == {"pq.hybrid_kex": ca.PASS}
+
+
+@needs_groups
+@pytest.mark.parametrize("key", [ec.generate_private_key(ec.SECP256R1()), rsa.generate_private_key(65537, 2048)],
+                         ids=["ecdsa-cert", "rsa-cert"])
+def test_groups_classical_only_and_legacy_curve(server_ctx, key):
+    # Server preference puts secp224r1 first: with an ECDSA cert only the fallback offer (g + P-256...) can see it.
+    port = server_ctx(key=key, groups="secp224r1:secp256r1", ciphers="ECDHE:@SECLEVEL=0")
+    r = ca.TargetResult("site", "x")
+    groups = ca.check_groups(r, HOST, port)
+    assert groups == [0x0017]
+    assert statuses(r)["tls.curves.legacy"] == ca.WARN and "secp224r1" in r.findings[-1].detail
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, HOST, port, profile=ca.load_profile("mozilla-intermediate"), groups=groups)
+    assert statuses(r) == {"pq.hybrid_kex": ca.WARN}
+
+
+def test_groups_skip_without_tls13(server_ctx):
+    port = server_ctx(max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    assert ca.check_groups(r, HOST, port) is None
+    assert statuses(r) == {"tls.groups": ca.SKIP} and "not supported" in r.findings[0].detail
+
+
+def test_kyber_draft_only(monkeypatch):
+    monkeypatch.setattr(ca, "enumerate_tls13_groups", lambda h, p: ([0x001D, 0x6399], ""))
+    monkeypatch.setattr(ca, "raw_tls", lambda h, p, hello: ca.RawHello(outcome="alert", alert=40))
+    r = ca.TargetResult("site", "x")
+    ca.check_groups(r, "h", 443)
+    assert statuses(r) == {"tls.groups": ca.INFO, "pq.kyber_draft": ca.WARN}
+
+
+@pytest.mark.parametrize("group,bits,status,prime", [
+    ("modp_1536", 1536, ca.WARN, None),       # RFC 3526: well-known, safe prime, < 2048
+    ("ffdhe2048", 2048, ca.PASS, None),       # RFC 7919
+    ("dh_1024_160", 1024, ca.WARN, ca.WARN),  # RFC 5114: not a safe prime
+])
+def test_dhe_params_live(server_ctx, group, bits, status, prime):
+    port = server_ctx(key=rsa.generate_private_key(65537, 2048), dh=group, ciphers="DHE+AESGCM:@SECLEVEL=0",
+                      max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, port)
+    s = statuses(r)
+    assert s["tls.dhe"] == status and s.get("tls.dhe.prime") == prime
+    d = next(f.detail for f in r.findings if f.check == "tls.dhe")
+    assert f"{bits} bits" in d and ("well-known" in d) == (group != "dh_1024_160")
+
+
+def test_dhe_not_enabled(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.dhe": ca.PASS}
+
+
+def test_dhe_tiny_custom_prime_from_canned_ske(canned):
+    p = 0xFFFFFFFFFFFFFFC5  # 64-bit prime, not a safe prime
+    pb = p.to_bytes(8, "big")
+    ske_body = struct.pack("!H", 8) + pb + b"\x00\x01\x02" + b"\x00\x01\x05"
+    ske = struct.pack("!BHH", 22, 0x0303, 4 + len(ske_body)) + b"\x0c" + len(ske_body).to_bytes(3, "big") + ske_body
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, canned(server_hello(cipher=0x009E) + ske + HELLO_DONE))
+    s = statuses(r)
+    assert s == {"tls.dhe": ca.FAIL, "tls.dhe.prime": ca.WARN}
+    assert "custom prime" in r.findings[0].detail
+
+
+def test_probable_prime_and_shape():
+    assert ca._is_probable_prime(2**127 - 1) and not ca._is_probable_prime(2**127 + 1)
+    assert not ca._is_probable_prime(561)  # Carmichael number
+    assert ca._well_known_shape((1 << 1024) - 1) and not ca._well_known_shape((1 << 1023) + 1)

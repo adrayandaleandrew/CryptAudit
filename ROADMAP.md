@@ -16,12 +16,12 @@ implemented **and** has tests, then update the progress table.
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
 | 1 | Free passive wins | none | 16 / 16 |
-| 2 | Raw TLS engine | none | 6 / 12 |
+| 2 | Raw TLS engine | none | 8 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **27 / 79** |
+| **Total** | | | **29 / 79** |
 
 ---
 
@@ -78,8 +78,11 @@ Makes every later check cheaper and safer to add.
 - [x] **E1** ClientHello builder / ServerHello + extension parser (`struct`), with tests against local servers · enabler · Pri High
   - Sends only well-formed hellos. HRR is requested with an empty `key_share` list (RFC 8446 4.2.8); a share for a group not offered is rejected with `illegal_parameter`.
 - [x] **T7** SSLv3 / SSLv2 accepted (POODLE, DROWN) · passive · FP Low · Pri High
-- [ ] **T8** DHE parameter size and well-known primes (Logjam, <2048) · passive · FP Low · Pri High
-- [ ] **T9** Named-group + post-quantum enumeration and preference (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, obsolete Kyber draft 0x6399) · passive · FP Low · Pri High
+- [x] **T8** DHE parameter size and well-known primes (Logjam, <2048) · passive · FP Low · Pri High
+  - Prime identity is not matched against embedded RFC 7919 constants (not transcribed from memory). Instead: well-known shape (top and bottom 64 bits set, as in RFC 2409/3526/7919) plus a Miller-Rabin safe-prime test; a non-safe prime is WARN (e.g. RFC 5114 groups).
+- [x] **T9** Named-group + post-quantum enumeration and preference (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, obsolete Kyber draft 0x6399) · passive · FP Low · Pri High
+  - One TLS 1.3 hello per group with an empty `key_share`; an HRR naming the group proves support (no ML-KEM code needed). `pq.hybrid_kex` now uses this result and falls back to `openssl s_client` only when TLS 1.3 enumeration is unavailable. Pure ML-KEM also counts as PQ.
+  - Legacy TLS 1.2 curves (RFC 8422 deprecated: secp192r1, secp224r1, secp256k1, sect163k1, sect233k1): if alone is refused, retried with P-256/384/521 after it (ECDSA-cert servers need their curve listed). A server that prefers P-256 over an enabled legacy curve is not detected.
 - [x] **T11** TLS compression (CRIME) · passive · Pri Med
 - [x] **T12** Secure renegotiation (`renegotiation_info`) · passive · Pri Med
 - [x] **T13** Extended Master Secret · passive · Pri Med

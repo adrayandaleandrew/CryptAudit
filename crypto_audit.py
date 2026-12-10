@@ -113,6 +113,10 @@ REFS: dict[str, list[str]] = {
     "tls.renegotiation": ["CVE-2009-3555", *_TLS],
     "tls.ems":        ["NIST SP 800-52r2", *_TLS],
     "tls.heartbeat":  ["CVE-2014-0160", *_TLS],
+    "tls.dhe":        ["CWE-326", "CVE-2015-4000", *_TLS],
+    "tls.curves.legacy": ["CWE-326", *_TLS],
+    "pq.kyber_draft": ["NIST IR 8547"],
+    "pq.preference":  ["NIST IR 8547"],
     "cipher.raccoon": ["CWE-327", "CVE-2020-1968", *_TLS],
     "cipher.sweet32": ["CWE-327", "CVE-2016-2183", *_TLS],
     "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
@@ -1054,6 +1058,169 @@ def check_ciphers(res, host, port, supported, profile=None):
                     "Restrict TLS 1.2 ciphers to: " + (", ".join(sorted(p.tls12_ciphers)) or "none (TLS 1.3 only)"))
 
 
+# --------------------------------------------------------------------------
+# T8 DHE parameters (Logjam) and T9 named groups / post-quantum enumeration
+# --------------------------------------------------------------------------
+DHE_SUITES = [0x009E, 0x009F, 0xCCAA, 0x0033, 0x0039, 0x0067, 0x006B, 0x0045, 0x0088, 0x0016]
+ECDHE_SUITES = [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8, 0xC009, 0xC013, 0xC00A, 0xC014, 0xC023, 0xC027]
+HYBRID_GROUPS = [0x11EC, 0x11EB, 0x11ED]
+PURE_MLKEM = [0x0200, 0x0201, 0x0202]
+KYBER_DRAFT = 0x6399
+CLASSICAL_GROUPS = [0x001D, 0x0017, 0x0018, 0x0019, 0x001E, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104]
+TLS13_PROBE_GROUPS = CLASSICAL_GROUPS + PURE_MLKEM + HYBRID_GROUPS + [KYBER_DRAFT]
+# RFC 8422 5.1.1 deprecates named curves 1-22; probe the ones still seen in the wild.
+LEGACY_CURVES = {0x0013: "secp192r1", 0x0015: "secp224r1", 0x0016: "secp256k1", 0x0001: "sect163k1",
+                 0x0006: "sect233k1"}
+
+
+def group_name(g: int) -> str:
+    return GROUP_NAMES.get(g, LEGACY_CURVES.get(g, f"0x{g:04x}"))
+
+
+def _is_probable_prime(n: int, rounds: int = 16) -> bool:
+    if n < 4:
+        return n in (2, 3)
+    for sp in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % sp == 0:
+            return n == sp
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d, r = d // 2, r + 1
+    for _ in range(rounds):
+        a = 2 + int.from_bytes(os.urandom((n.bit_length() + 7) // 8 + 8), "big") % (n - 3)
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _well_known_shape(p: int) -> bool:
+    """RFC 2409/3526/7919 primes have their top and bottom 64 bits all set."""
+    b, ones = p.bit_length(), (1 << 64) - 1
+    return b > 128 and p >> (b - 64) == ones and p & ones == ones
+
+
+def parse_dhe_ske(body: bytes) -> tuple[int, int] | None:
+    """(p, g) from a DHE ServerKeyExchange body, or None."""
+    try:
+        lp = struct.unpack_from("!H", body)[0]
+        pv = int.from_bytes(body[2:2 + lp], "big")
+        lg = struct.unpack_from("!H", body, 2 + lp)[0]
+        gv = int.from_bytes(body[4 + lp:4 + lp + lg], "big")
+    except struct.error:
+        return None
+    return (pv, gv) if pv and lp == len(body[2:2 + lp]) else None
+
+
+def _ske(r: RawHello) -> bytes | None:
+    return next((b for t, b in r.messages if t == 12), None)
+
+
+def check_dhe(res, host, port):
+    r = raw_tls(host, port, tls12_hello(host, suites=DHE_SUITES, groups=[0x001D, 0x0017, 0x0018]))
+    if r.outcome != "hello" or (r.version or 0) >= 0x0304:
+        if r.outcome in ("timeout", "error"):
+            res.add("tls.dhe", INCONCLUSIVE, f"DHE probe got {r.describe()}")
+        else:
+            res.add("tls.dhe", PASS, "DHE key exchange not accepted (ECDHE only)")
+        return
+    ske = _ske(r)
+    params = parse_dhe_ske(ske) if ske else None
+    if params is None:
+        res.add("tls.dhe", INCONCLUSIVE, f"Server chose 0x{r.cipher:04x} but no readable DHE ServerKeyExchange")
+        return
+    pv, gv = params
+    bits = pv.bit_length()
+    known = _well_known_shape(pv)
+    what = f"DHE group {bits} bits ({'well-known RFC 2409/3526/7919-style prime' if known else 'custom prime'})"
+    if bits < 1024:
+        res.add("tls.dhe", FAIL, f"{what}: breakable (Logjam)", "Use ffdhe2048+ (RFC 7919) or disable DHE.")
+    elif bits < 2048:
+        res.add("tls.dhe", WARN, f"{what}: under 2048 bits" + (
+            "; a shared 1024-bit group is the Logjam precomputation target" if known and bits <= 1024 else ""),
+            "Use ffdhe2048+ (RFC 7919) or disable DHE.")
+    else:
+        res.add("tls.dhe", PASS, what)
+    if bits <= 8192:
+        q = (pv - 1) // 2
+        if not (_is_probable_prime(pv) and _is_probable_prime(q)):
+            res.add("tls.dhe.prime", WARN, f"DHE prime ({bits} bits) is not a safe prime; small-subgroup attacks "
+                    "are possible if keys are reused", "Use an RFC 7919 ffdhe group.")
+        if not 1 < gv < pv - 1:
+            res.add("tls.dhe.prime", FAIL, f"DHE generator g={gv} is degenerate", "Use an RFC 7919 ffdhe group.")
+
+
+def _hrr_group(host, port, groups) -> tuple[int | None, RawHello]:
+    r = raw_tls(host, port, tls13_hello(host, groups, []))
+    ks = r.extensions.get(EXT_KEY_SHARE, b"")
+    return (struct.unpack("!H", ks[:2])[0] if r.hrr and len(ks) >= 2 else None), r
+
+
+def enumerate_tls13_groups(host, port) -> tuple[list[int] | None, str]:
+    """Groups the server accepts in TLS 1.3, proven by a HelloRetryRequest naming each one."""
+    accepted, failures = [], 0
+    for g in TLS13_PROBE_GROUPS:
+        sel, r = _hrr_group(host, port, [g])
+        if sel == g:
+            accepted.append(g)
+        elif r.outcome == "alert" and r.alert == 70 and g == TLS13_PROBE_GROUPS[0]:
+            return None, "TLS 1.3 not supported"
+        elif r.outcome in ("timeout", "error", "not_tls"):
+            failures += 1
+    if failures and not accepted:
+        return None, "TLS 1.3 group probes failed"
+    return accepted, ""
+
+
+def check_groups(res, host, port) -> list[int] | None:
+    groups, why = enumerate_tls13_groups(host, port)
+    if groups is None:
+        res.add("tls.groups", SKIP, f"TLS 1.3 named groups not enumerated ({why})")
+    else:
+        res.add("tls.groups", INFO, "TLS 1.3 groups accepted: " + (", ".join(map(group_name, groups)) or "none"))
+        hybrid = [g for g in HYBRID_GROUPS if g in groups]
+        if KYBER_DRAFT in groups:
+            if hybrid:
+                res.add("pq.kyber_draft", INFO, "Obsolete X25519Kyber768Draft00 (0x6399) still accepted alongside "
+                        "standard hybrids", "Remove the pre-standard draft group.")
+            else:
+                res.add("pq.kyber_draft", WARN, "Only the obsolete X25519Kyber768Draft00 (0x6399) is accepted; "
+                        "current clients no longer offer it", "Enable X25519MLKEM768 (0x11EC).")
+        classical = [g for g in CLASSICAL_GROUPS if g in groups]
+        if hybrid and classical:
+            h, c = hybrid[0], classical[0]
+            first, _ = _hrr_group(host, port, [c, h])
+            second, _ = _hrr_group(host, port, [h, c])
+            if first == h:
+                pref = f"server prefers {group_name(h)} even when the client lists it second"
+            elif second == h:
+                pref = f"server follows the client's order between {group_name(h)} and {group_name(c)}"
+            else:
+                pref = f"server prefers classical {group_name(c)} even when the client prefers {group_name(h)}"
+            res.add("pq.preference", INFO, pref[0].upper() + pref[1:])
+    legacy = []
+    for g, name in LEGACY_CURVES.items():
+        # Alone first; then with P-256/384/521 after it, because a TLS 1.2 server with an ECDSA certificate
+        # refuses a client that does not list the certificate's curve (RFC 8422). Only an SKE naming g counts.
+        for offer in ([g], [g, 0x0017, 0x0018, 0x0019]):
+            r = raw_tls(host, port, tls12_hello(host, suites=ECDHE_SUITES, groups=offer))
+            ske = _ske(r) if r.outcome == "hello" else None
+            if ske and len(ske) >= 3 and ske[0] == 3:
+                if struct.unpack_from("!H", ske, 1)[0] == g:
+                    legacy.append(name)
+                break
+    if legacy:
+        res.add("tls.curves.legacy", WARN, f"Deprecated ECDHE curves accepted in TLS 1.2: {', '.join(legacy)} "
+                "(RFC 8422)", "Allow only X25519, P-256 and P-384 (plus hybrids).")
+    return groups
+
+
 def openssl_supports_mlkem(binary="openssl") -> bool:
     path = shutil.which(binary)
     if not path:
@@ -1065,8 +1232,19 @@ def openssl_supports_mlkem(binary="openssl") -> bool:
     return "ML-KEM" in out.upper() or "MLKEM" in out.upper()
 
 
-def check_pq(res, host, port, openssl_bin="openssl", profile=None):
+def check_pq(res, host, port, openssl_bin="openssl", profile=None, groups=None):
+    """Hybrid PQ key exchange: from the raw group enumeration when it ran, else via openssl s_client."""
     prof = profile or BASELINE
+    if groups is not None:
+        pq = [g for g in HYBRID_GROUPS + PURE_MLKEM if g in groups]
+        if pq:
+            res.add("pq.hybrid_kex", PASS, f"ML-KEM key exchange supported: {', '.join(map(group_name, pq))}")
+        else:
+            res.add("pq.hybrid_kex", prof.pq_missing, "Hybrid ML-KEM not supported in TLS 1.3. Recommended, not a "
+                    "current vulnerability.", "Enable X25519MLKEM768 (OpenSSL 3.5+, BoringSSL, recent "
+                    "nginx/Caddy/CDNs) as part of PQ migration.")
+        prof.apply_rules(res, "pq.hybrid_kex", hybrid=bool(pq))
+        return
     if not openssl_supports_mlkem(openssl_bin):
         res.add("pq.hybrid_kex", SKIP, "OpenSSL 3.5+ with ML-KEM not found; hybrid PQ check skipped",
                 "Install OpenSSL 3.5+ or pass --openssl /path/to/openssl.")
@@ -1576,8 +1754,10 @@ def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_po
     supported = check_protocols(res, host, port, profile=p)
     check_legacy_ssl(res, host, port)
     check_tls12_extensions(res, host, port)
+    check_dhe(res, host, port)
     check_ciphers(res, host, port, supported, profile=p)
-    check_pq(res, host, port, openssl_bin, profile=p)
+    groups = check_groups(res, host, port)
+    check_pq(res, host, port, openssl_bin, profile=p, groups=groups)
     check_http(res, host, port, http_port, cafile, insecure, profile=p)
     return res
 
