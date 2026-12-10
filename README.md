@@ -91,6 +91,10 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **Ciphers:** lists every TLS ≤1.2 cipher the server accepts and labels each one as weak (RC4, DES, NULL, EXPORT, anon and so on), without forward secrecy, CBC (non-AEAD), or strong
 - **Post-quantum:** whether hybrid `X25519MLKEM768` key exchange is negotiated (INFO only, because this is a recommendation rather than a vulnerability)
 - **HTTP:** HSTS present with `max-age` ≥ 180 days, `Secure` and `HttpOnly` set on cookies, and plain HTTP redirecting to HTTPS
+- **HSTS preload:** when the `preload` directive is present, `max-age` ≥ 31536000 and `includeSubDomains` are required (WARN otherwise)
+- **Cookie scoping:** broken `__Host-` / `__Secure-` prefix rules and `SameSite=None` without `Secure` (WARN, browsers reject the cookie); session-like cookies without `SameSite` or with `Domain` (INFO); default framework session names such as `JSESSIONID` (INFO)
+- **Header hygiene:** obsolete `Expect-CT` / `Public-Key-Pins` (INFO), weak `Referrer-Policy` (`unsafe-url` WARN, others INFO), BREACH precondition: compressed response with a token-like form field (INFO)
+- **Cipher preconditions:** suites enabling RSA key exchange (ROBOT), static (EC)DH (Raccoon) and 64-bit block ciphers (Sweet32) are named (INFO). These are preconditions, not tests for the attacks
 
 ### Android (`--apk`)
 

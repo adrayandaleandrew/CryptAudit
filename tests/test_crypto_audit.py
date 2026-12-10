@@ -480,13 +480,18 @@ def _headers(raw: str) -> http.client.HTTPMessage:
     return http.client.parse_headers(io.BytesIO(raw.replace("\n", "\r\n").encode() + b"\r\n"))
 
 
-def _fake_http(monkeypatch, https=None, plain=None):
-    """https/plain: (status, header text) or an Exception to raise."""
+def _fake_http(monkeypatch, https=None, plain=None, paths=None):
+    """https/plain: (status, header text[, body]) or an Exception to raise, for "/".
+    paths: {path: spec} for other HTTPS paths; anything else is a 404."""
     def fake(host, port, path="/", tls=True, cafile=None, insecure=True):
-        spec = https if tls else plain
+        if path != "/":
+            spec = (paths or {}).get(path, (404, ""))
+        else:
+            spec = https if tls else plain
         if isinstance(spec, Exception):
             raise spec
-        return spec[0], _headers(spec[1])
+        body = spec[2] if len(spec) > 2 else b""
+        return spec[0], _headers(spec[1]), body.encode() if isinstance(body, str) else body
     monkeypatch.setattr(ca, "_http", fake)
 
 
@@ -1082,7 +1087,7 @@ def test_operational_results_have_no_refs(check):
 
 def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
-                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4})$")
+                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,})$")
     for key, refs in ca.REFS.items():
         # an empty list is an explicit "no refs" override of a broader prefix
         assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
@@ -2411,3 +2416,95 @@ def test_earliest_sct_min_and_utc():
         SimpleNamespace(timestamp=dt.datetime(2025, 3, 2, 10)), SimpleNamespace(timestamp=dt.datetime(2025, 3, 1, 9))])))
     assert ca.earliest_sct(fake) == D(2025, 3, 1, 9)
     assert ca.earliest_sct(PKI.leaf) is None
+
+
+# ---------------- T10: cipher precondition tags ----------------
+@pytest.mark.parametrize("name,kx", [
+    ("AES128-SHA", "rsa"), ("AES256-GCM-SHA384", "rsa"), ("DES-CBC3-SHA", "rsa"), ("RC4-SHA", "rsa"),
+    ("CAMELLIA128-SHA", "rsa"), ("ECDHE-RSA-AES128-GCM-SHA256", "other"), ("DHE-RSA-AES256-SHA", "other"),
+    ("EDH-RSA-DES-CBC3-SHA", "other"), ("ADH-AES128-SHA", "other"), ("AECDH-NULL-SHA", "other"),
+    ("PSK-AES128-CBC-SHA", "other"), ("SRP-AES-128-CBC-SHA", "other"),
+    ("DH-RSA-AES128-SHA", "static-dh"), ("ECDH-ECDSA-AES128-SHA", "static-dh"),
+])
+def test_cipher_kx(name, kx):
+    assert ca.cipher_kx(name) == kx
+
+
+def test_cipher_precondition_tags_are_info_and_named():
+    r = ca.TargetResult("site", "x")
+    ca.tag_cipher_preconditions(r, {"AES128-SHA", "DES-CBC3-SHA", "ECDH-RSA-AES128-SHA", "ECDHE-RSA-AES128-GCM-SHA256"})
+    by = {f.check: f for f in r.findings}
+    assert {k: f.status for k, f in by.items()} == {"cipher.robot": ca.INFO, "cipher.raccoon": ca.INFO,
+                                                    "cipher.sweet32": ca.INFO}
+    assert "ROBOT precondition" in by["cipher.robot"].detail and "not a test" in by["cipher.robot"].detail
+    assert "CVE-2020-1968" in by["cipher.raccoon"].refs and "CVE-2016-2183" in by["cipher.sweet32"].refs
+    r = ca.TargetResult("site", "x")
+    ca.tag_cipher_preconditions(r, {"ECDHE-RSA-AES128-GCM-SHA256"})
+    assert r.findings == []
+
+
+# ---------------- H13: HSTS preload ----------------
+@pytest.mark.parametrize("hsts,expected", [
+    ("max-age=63072000; includeSubDomains; preload", ca.PASS),
+    ('max-age="31536000"; includesubdomains; preload', ca.PASS),   # quoted, case-insensitive
+    ("max-age=15552000; includeSubDomains; preload", ca.WARN),
+    ("max-age=63072000; preload", ca.WARN),
+    ("max-age=63072000; includeSubDomains", None),                  # not requested: no finding
+])
+def test_hsts_preload(hsts, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_hsts_preload(r, hsts)
+    assert statuses(r).get("http.hsts_preload") == expected
+
+
+# ---------------- H2: cookie scoping ----------------
+@pytest.mark.parametrize("raw,expected", [
+    ("__Host-sid=1; Secure; HttpOnly; Path=/; SameSite=Lax", {}),
+    ("__Host-sid=1; Secure; HttpOnly; Path=/app; SameSite=Lax", {"cookie.__Host-sid.prefix": ca.WARN}),
+    ("__Host-sid=1; Secure; Path=/; Domain=example.com; SameSite=Lax",
+     {"cookie.__Host-sid.prefix": ca.WARN, "cookie.__Host-sid.domain": ca.INFO}),
+    ("__Secure-x=1; Path=/", {"cookie.__Secure-x.prefix": ca.WARN}),
+    ("pref=1; SameSite=None", {"cookie.pref.samesite": ca.WARN}),
+    ("session_id=1; Secure; HttpOnly", {"cookie.session_id.samesite": ca.INFO}),
+    ("auth=1; Secure; HttpOnly; SameSite=Lax; Domain=.example.com", {"cookie.auth.domain": ca.INFO}),
+    ("JSESSIONID=1; Secure; HttpOnly; SameSite=Strict", {"cookie.JSESSIONID.default_name": ca.INFO}),
+    ("theme=dark", {}),                                              # not session-like: no SameSite note
+])
+def test_cookie_scope(raw, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_cookie_scope(r, *ca.parse_set_cookie(raw))
+    assert statuses(r) == expected
+
+
+def test_cookie_scope_runs_in_check_http(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Set-Cookie: PHPSESSID=1; Secure; HttpOnly\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    s = statuses(r)
+    assert s["cookie.PHPSESSID"] == ca.PASS and s["cookie.PHPSESSID.samesite"] == ca.INFO
+    assert s["cookie.PHPSESSID.default_name"] == ca.INFO
+    assert "WSTG-SESS-02" in next(f for f in r.findings if f.check == "cookie.PHPSESSID.samesite").refs
+
+
+# ---------------- H15: header hygiene ----------------
+@pytest.mark.parametrize("hdrs,body,expected", [
+    ("Expect-CT: max-age=0\nPublic-Key-Pins: pin-sha256=\"x\"\n", b"",
+     {"http.header.expect-ct": ca.INFO, "http.header.public-key-pins": ca.INFO}),
+    ("Referrer-Policy: unsafe-url\n", b"", {"http.referrer_policy": ca.WARN}),
+    ("Referrer-Policy: no-referrer-when-downgrade\n", b"", {"http.referrer_policy": ca.INFO}),
+    ("Referrer-Policy: unsafe-url, strict-origin-when-cross-origin\n", b"", {}),  # last known value wins
+    ("Referrer-Policy: strict-origin-when-cross-origin\n", b"", {}),
+    ("Content-Encoding: gzip\n", b'<form><input type="hidden" name="csrf_token" value="abc"></form>',
+     {"http.breach": ca.INFO}),
+    ("Content-Encoding: gzip\n", b"<p>no forms</p>", {}),
+    ("", b'<input name="csrf_token">', {}),                       # not compressed
+])
+def test_header_hygiene(hdrs, body, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_header_hygiene(r, _headers(hdrs), body)
+    assert statuses(r) == expected
+
+
+def test_http_decompresses_gzip_body(strong_server):
+    status, headers, body = ca._http(HOST, strong_server.port)
+    assert status == 200 and body == b"ok"

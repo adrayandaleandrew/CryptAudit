@@ -28,6 +28,7 @@ import subprocess
 import sys
 import warnings
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
@@ -45,6 +46,7 @@ PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
 INCONCLUSIVE = "INCONCLUSIVE"
 SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 2, WARN: 3, FAIL: 4}  # INCONCLUSIVE > INFO: "unknown" outranks a note
 TIMEOUT = 8.0
+MAX_BODY = 1024 * 1024  # bytes of an HTTP response body to read / decompress
 
 
 PASSIVE, LIGHT_ACTIVE, INTRUSIVE = "passive", "light-active", "intrusive"
@@ -84,6 +86,11 @@ REFS: dict[str, list[str]] = {
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
     "http.redirect":  ["CWE-319", "WSTG-CRYP-03"],
     "cookie":         ["WSTG-SESS-02"],
+    "http.hsts_preload": ["WSTG-CONF-07"],
+    "http.referrer_policy": ["CWE-200"],
+    "http.breach":    ["CVE-2013-3587"],
+    "cipher.raccoon": ["CWE-327", "CVE-2020-1968", *_TLS],
+    "cipher.sweet32": ["CWE-327", "CVE-2016-2183", *_TLS],
     "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
     "apk.nsc":        ["MASVS-NETWORK-1"],
     "apk.cleartext.legacy": ["CWE-319", "MASVS-NETWORK-1"],
@@ -686,6 +693,32 @@ def classify_cipher(name: str) -> tuple[str, str]:
     return PASS, "strong"
 
 
+_OTHER_KX = re.compile(r"^(?:ECDHE|DHE|EDH|ADH|AECDH|PSK|RSA-PSK|DHE-PSK|ECDHE-PSK|SRP|GOST\d*|DH|ECDH)-")
+
+
+def cipher_kx(name: str) -> str:
+    """Key exchange of an OpenSSL TLS<=1.2 cipher name: rsa (static), static-dh, or other."""
+    if re.match(r"^(?:DH|ECDH)-", name):
+        return "static-dh"
+    return "other" if _OTHER_KX.match(name) else "rsa"
+
+
+def tag_cipher_preconditions(res, accepted):
+    """T10: name known attack preconditions. Presence is not proof of exploitability."""
+    rsa_kx = sorted(c for c in accepted if cipher_kx(c) == "rsa")
+    static_dh = sorted(c for c in accepted if cipher_kx(c) == "static-dh")
+    block64 = sorted(c for c in accepted if re.search(r"DES|IDEA|RC2", c))
+    if rsa_kx:
+        res.add("cipher.robot", INFO, f"RSA key exchange enabled (ROBOT precondition; not a test for the oracle): "
+                f"{', '.join(rsa_kx)}", "Disable TLS_RSA_* suites; use ECDHE.")
+    if static_dh:
+        res.add("cipher.raccoon", INFO, f"Static (EC)DH key exchange enabled (Raccoon precondition): "
+                f"{', '.join(static_dh)}", "Disable DH-*/ECDH-* suites; use ephemeral ECDHE.")
+    if block64:
+        res.add("cipher.sweet32", INFO, f"64-bit block ciphers enabled (Sweet32): {', '.join(block64)}",
+                "Disable 3DES/DES/IDEA suites.")
+
+
 def check_ciphers(res, host, port, supported, profile=None):
     p = profile or BASELINE
     versions = [v for v in ("TLSv1.2", "TLSv1.1", "TLSv1.0") if v in supported]
@@ -715,6 +748,7 @@ def check_ciphers(res, host, port, supported, profile=None):
     for (st, why), names in sorted(groups.items(), key=lambda kv: -SEVERITY_ORDER[kv[0][0]]):
         fix = "" if st == PASS else "Restrict to ECDHE with AES-GCM or ChaCha20-Poly1305."
         res.add(f"cipher.{ids[why]}", st, f"{len(names)} accepted, {why}: {', '.join(names)}", fix)
+    tag_cipher_preconditions(res, accepted)
     if p.tls12_ciphers is not None:
         extra = sorted(c for c in accepted if c not in p.tls12_ciphers and classify_cipher(c)[0] == PASS)
         if extra:
@@ -767,10 +801,16 @@ def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
     else:
         conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
     try:
-        conn.request("GET", path, headers={"User-Agent": "crypto-audit/1.0"})
+        # Accept-Encoding: gzip lets the BREACH check see whether the server compresses.
+        conn.request("GET", path, headers={"User-Agent": "crypto-audit/1.0", "Accept-Encoding": "gzip"})
         r = conn.getresponse()
-        r.read(65536)
-        return r.status, r.headers
+        body = r.read(MAX_BODY)
+        if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, MAX_BODY)
+            except zlib.error:
+                body = b""
+        return r.status, r.headers, body
     finally:
         conn.close()
 
@@ -798,10 +838,94 @@ def parse_set_cookie(raw: str) -> tuple[str, str, dict[str, str]]:
     return name.strip(), value.strip(), attrs
 
 
+def _hsts_directives(value: str) -> dict[str, str]:
+    out = {}
+    for part in value.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k:
+            out.setdefault(k.strip().lower(), v.strip().strip('"'))
+    return out
+
+
+def check_hsts_preload(res, hsts: str):
+    """H13: hstspreload.org requirements that one response can show."""
+    d = _hsts_directives(hsts)
+    try:
+        age = int(d.get("max-age", "0"))
+    except ValueError:
+        age = 0
+    missing = [x for x, ok in (("max-age >= 31536000", age >= 31536000),
+                               ("includeSubDomains", "includesubdomains" in d)) if not ok]
+    if "preload" in d:
+        if missing:
+            res.add("http.hsts_preload", WARN, f"HSTS has 'preload' but is not eligible: missing {', '.join(missing)}",
+                    "hstspreload.org rejects (and may drop) the domain until fixed.")
+        else:
+            res.add("http.hsts_preload", PASS, "HSTS meets the header requirements for preloading")
+    # Without 'preload' the site has not asked to be preloaded: a choice, not a finding.
+
+
+SESSION_COOKIE_RE = re.compile(r"sess|^sid$|auth|token|jwt|login|remember|^id$", re.I)
+DEFAULT_SESSION_NAMES = {"phpsessid", "jsessionid", "asp.net_sessionid", "aspsessionid", "connect.sid",
+                         "laravel_session", "cfid", "cftoken", "ci_session", "rack.session", "_session_id"}
+
+
+def check_cookie_scope(res, name: str, value: str, attrs: dict[str, str]):
+    """H2: prefix rules, SameSite and Domain scoping from the raw Set-Cookie attributes."""
+    secure = "secure" in attrs
+    if name.startswith("__Host-"):
+        bad = [x for x, ok in (("Secure", secure), ("Path=/", attrs.get("path") == "/"),
+                               ("no Domain", "domain" not in attrs)) if not ok]
+        if bad:
+            res.add(f"cookie.{name}.prefix", WARN, f"__Host- cookie breaks the prefix rules (needs {', '.join(bad)}); "
+                    "browsers reject it", "Set Secure and Path=/, and drop Domain.")
+    elif name.startswith("__Secure-") and not secure:
+        res.add(f"cookie.{name}.prefix", WARN, "__Secure- cookie without Secure; browsers reject it", "Set Secure.")
+    samesite = attrs.get("samesite")
+    if samesite is not None and samesite.lower() == "none" and not secure:
+        res.add(f"cookie.{name}.samesite", WARN, "SameSite=None without Secure; browsers reject the cookie",
+                "Add Secure, or use SameSite=Lax.")
+    base = re.sub(r"^__(?:Host|Secure)-", "", name)
+    session = bool(SESSION_COOKIE_RE.search(base)) or base.lower() in DEFAULT_SESSION_NAMES
+    if session and samesite is None:
+        res.add(f"cookie.{name}.samesite", INFO, "Session-like cookie without SameSite (browser defaults differ)",
+                "Set SameSite=Lax (or Strict).")
+    if session and "domain" in attrs:
+        res.add(f"cookie.{name}.domain", INFO, f"Session-like cookie scoped to Domain={attrs['domain']} "
+                "(sent to every subdomain)", "Omit Domain, or use the __Host- prefix.")
+    if name.lower() in DEFAULT_SESSION_NAMES:
+        res.add(f"cookie.{name}.default_name", INFO, f"Default session cookie name {name} reveals the framework",
+                "Rename it to something generic, e.g. 'id'.")
+
+
+_WEAK_REFERRER = {"unsafe-url": WARN, "no-referrer-when-downgrade": INFO, "origin": INFO,
+                  "origin-when-cross-origin": INFO}
+_CSRF_FIELD_RE = re.compile(rb"""<input[^>]+name=["']?[^"'>]*(?:csrf|xsrf|token|nonce)""", re.I)
+
+
+def check_header_hygiene(res, headers, body: bytes = b""):
+    """H15: obsolete pinning headers, Referrer-Policy, BREACH precondition."""
+    for h, why in (("Expect-CT", "Expect-CT is obsolete (CT is enforced by browsers)"),
+                   ("Public-Key-Pins", "HTTP Public Key Pinning is obsolete and risks locking users out"),
+                   ("Public-Key-Pins-Report-Only", "HTTP Public Key Pinning is obsolete")):
+        if headers.get(h):
+            res.add(f"http.header.{h.lower()}", INFO, f"{why}: {h} header present", f"Remove the {h} header.")
+    rp = headers.get("Referrer-Policy")
+    if rp:
+        last = [x.strip().lower() for x in rp.split(",") if x.strip()][-1:]  # browsers use the last value they know
+        if last and last[0] in _WEAK_REFERRER:
+            res.add("http.referrer_policy", _WEAK_REFERRER[last[0]], f"Referrer-Policy: {rp} can leak URLs "
+                    "(paths and query strings) to other sites", "Use strict-origin-when-cross-origin or stricter.")
+    if (headers.get("Content-Encoding") or "").lower() in ("gzip", "br", "deflate") and _CSRF_FIELD_RE.search(body):
+        res.add("http.breach", INFO, "Compressed HTTPS response contains a token-like form field "
+                "(BREACH precondition, not a finding by itself)",
+                "Mask per-request tokens (XOR with a random pad) or disable compression on such pages.")
+
+
 def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     p = profile or BASELINE
     try:
-        status, headers = _http(host, port, cafile=cafile, insecure=True)
+        status, headers, body = _http(host, port, cafile=cafile, insecure=True)
     except Exception as e:
         res.add("http.fetch", INCONCLUSIVE, f"HTTPS request failed, HTTP headers and cookies not checked: {e}",
                 "Re-run when the site responds; check WAF/rate limits.")
@@ -818,8 +942,10 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
                     f"Use max-age >= {p.hsts_min_age} ({p.hsts_min_age // 86400} days).")
         else:
             res.add("http.hsts", PASS, f"HSTS: {hsts}")
+        check_hsts_preload(res, hsts)
 
     for raw in headers.get_all("Set-Cookie") or []:
+        check_cookie_scope(res, *parse_set_cookie(raw))
         name, _value, attrs = parse_set_cookie(raw)
         missing = [f for f in ("secure", "httponly") if f not in attrs]
         if "secure" in missing:
@@ -830,11 +956,12 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
                     "Set HttpOnly unless JavaScript must read it.", refs=["CWE-1004"])
         else:
             res.add(f"cookie.{name}", PASS, "Secure and HttpOnly set")
+    check_header_hygiene(res, headers, body)
 
     if http_port == 0:
         return
     try:
-        st, h = _http(host, http_port, tls=False)
+        st, h, _ = _http(host, http_port, tls=False)
     except Exception:
         res.add("http.redirect", PASS, f"Plain HTTP port {http_port} not reachable")
         return
