@@ -1,0 +1,148 @@
+# crypto_audit roadmap
+
+Tracker for the improvements recommended in the black-box encryption research
+(`reports/Black box encryption audit checks.md`). Tick a box when the check is
+implemented **and** has tests, then update the progress table.
+
+**Legend**
+- ⭐ recommended next: fixes results that can be wrong today
+- **Mode:** `passive` (normal traffic / file reading) · `light active` (a few extra requests) · `INTRUSIVE` (opt-in only, behind `--intrusive`)
+- **Pri:** High / Med / Low · **FP:** false-positive risk
+- IDs (T = TLS/PKI, D = DNS/email, H = HTTP/app layer, M = mobile, X = cross-cutting, O = opt-in) match the research report
+
+## Progress
+
+| Phase | Theme | New deps | Done |
+|---|---|---|---|
+| 0 | Foundation | none | 0 / 5 |
+| 1 | Free passive wins | none | 0 / 16 |
+| 2 | Raw TLS engine | none | 0 / 12 |
+| 3 | DNS and email | `dnspython` | 0 / 12 |
+| 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
+| 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
+| 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
+| **Total** | | | **0 / 79** |
+
+---
+
+## Phase 0: Foundation
+
+Makes every later check cheaper and safer to add.
+
+- [ ] **X1** Rules-as-data profile engine: `--profile {mozilla-intermediate, mozilla-modern, nist, pci, cnsa2, ssllabs}` + `--as-of DATE` (date-based rules: cert lifetimes, NIST IR 8547). Vendor Mozilla guidelines JSON v6.0. · Pri High
+- [ ] **X2** Standards refs on every finding (ASVS, MASTG/MASWE, CWE, WSTG, PCI DSS, NIST IR 8547) · Pri High
+- [ ] **X4** Secret redaction helper: masked prefix/suffix + SHA-256 fingerprint in all outputs (required before H6/H9/M7) · Pri High
+- [ ] **X5** Explicit "inconclusive" results (blocked port 25, crt.sh down, FairPlay binary, obfuscated args) · Pri High
+- [ ] **F1** Add `refs` and `mode` fields to `Finding`; shared raw `Set-Cookie` parser (stdlib `SimpleCookie` drops attributes) · Pri High
+
+## Phase 1: Free passive wins (stdlib + `cryptography`, existing optional androguard)
+
+### Mobile correctness fixes
+- [ ] ⭐ **M5** FairPlay detection: `cryptid != 0` in `LC_ENCRYPTION_INFO(_64)` → report "binary encrypted, scan unreliable" instead of a false clean · passive · FP Low · Pri High
+- [ ] ⭐ **M3** Resolve `Cipher.getInstance` arguments (androguard xrefs): bare `AES`/`/ECB/` FAIL, `RSA/ECB/PKCS1Padding` WARN, `/GCM/NoPadding` PASS; replaces the bare "AES" string rule · passive · FP Low · Pri High
+- [ ] ⭐ **M1** Full Network Security Config parse: cleartext (base/per-domain), user CAs outside debug-overrides, minSdk ≤23 default trust, `overridePins`, expired/single pins, CT and ECH settings · passive · FP Low · Pri High
+- [ ] **M6** APK signing: v1-only with minSdk ≤25 (Janus), signer RSA <2048, SHA1/MD5 signature, Android debug cert · passive · FP Low · Pri High
+- [ ] **M11** Run ATS check on every `Frameworks/*` and `PlugIns/*.appex` Info.plist; `NSPinnedDomains` · passive · FP Low · Pri Med
+- [ ] **M15** Container handling: AAB, split APKs, `.apks`/`.xapk`, nested iOS bundles · passive · Pri Med
+
+### Certificates and TLS
+- [ ] **T1** Certificate lifetime vs CA/B Forum limit (398 d → 200 d from 2026-03-15 → 100 d 2027-03-15 → 47 d 2029-03-15) · passive · FP Low · Pri High
+- [ ] **T2** Chain completeness and order (missing intermediates, extra roots, expired intermediates) · passive · FP Low · Pri High
+- [ ] **T3** CA distrust table (Entrust, Chunghwa, Netlock, legacy Sectigo roots), versioned JSON with sources · passive · FP Low · Pri High
+- [ ] **T10** Tag static RSA / static DH suites as ROBOT / Raccoon preconditions · passive · FP Low · Pri Med
+
+### Web and API
+- [ ] **H1** Credentials over insecure channels: password forms posting to HTTP or via GET, credentials in URLs, Basic auth over HTTP · passive · FP Low · Pri High
+- [ ] **H2** Cookie scoping: SameSite, `__Host-`/`__Secure-` prefixes, session cookies with `Domain` · passive · FP Low · Pri High
+- [ ] **H3a** JWT decode-only analysis: `alg`, `jku`/`x5u`/`jwk`, `kid`, missing `exp`/`aud`, long lifetime, PII in payload · passive · FP Low · Pri High
+- [ ] **H4** OIDC discovery + JWKS: RSA <2048, `none`/`RSA1_5` advertised, private key members exposed · passive · FP Low · Pri High
+- [ ] **H13** HSTS preload eligibility (`includeSubDomains`, `preload`, max-age ≥ 31536000, HSTS on redirect) · passive · FP Low · Pri Med
+- [ ] **H15** Deprecated/hygiene headers: `Expect-CT` / `Public-Key-Pins` → "remove", Referrer-Policy, BREACH hint · passive · FP Low · Pri Low
+
+## Phase 2: Raw TLS engine (hand-built ClientHello + ServerHello parser, ~200–300 lines)
+
+- [ ] **E1** ClientHello builder / ServerHello + extension parser (`struct`), with tests against local servers · enabler · Pri High
+- [ ] **T7** SSLv3 / SSLv2 accepted (POODLE, DROWN) · passive · FP Low · Pri High
+- [ ] **T8** DHE parameter size and well-known primes (Logjam, <2048) · passive · FP Low · Pri High
+- [ ] **T9** Named-group + post-quantum enumeration and preference (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, obsolete Kyber draft 0x6399) · passive · FP Low · Pri High
+- [ ] **T11** TLS compression (CRIME) · passive · Pri Med
+- [ ] **T12** Secure renegotiation (`renegotiation_info`) · passive · Pri Med
+- [ ] **T13** Extended Master Secret · passive · Pri Med
+- [ ] **T14** Session resumption, ticket lifetime and key rotation · passive · FP Med · Pri Med
+- [ ] **T16** Heartbeat extension advertised (Heartbleed precondition) · passive · Pri Low–Med
+- [ ] **T17** TLS 1.3 suites, fallback SCSV, server preference, GREASE tolerance · passive · Pri Low
+- [ ] **T21** Mozilla / TLSRef profile compliance summary (uses X1) · passive · Pri Med–High
+- [ ] **X3** CBOM export (CycloneDX 1.6 `cryptographic-asset`), `--cbom FILE`; PCI DSS 12.3.3 evidence · Pri Med–High
+
+## Phase 3: DNS and email (`--dns` / `--email`, adds `dnspython`)
+
+- [ ] **D1** DNSSEC presence and validity · passive · Pri High
+- [ ] **D2** DNSSEC algorithms, DS digest, NSEC3 (RFC 9905: RSASHA1 5/7 MUST NOT) · passive · FP Very low · Pri High
+- [ ] **D3** MTA-STS: TXT record + policy file (mode, MX match, max_age) · passive · Pri High
+- [ ] **D4** MX STARTTLS grading on port 25 (EHLO/STARTTLS/QUIT, no mail sent; egress pre-check → inconclusive) · light active · Pri High
+- [ ] **D5** DKIM key strength (<1024 FAIL, 1024 WARN, Ed25519 PASS); user selectors first, small capped guess list, `--no-dkim-guess` · passive (light enumeration) · Pri High
+- [ ] **D6** CAA records (issuers, iodef; cross-check with T3/D11) · passive · Pri Med
+- [ ] **D7** TLS-RPT · passive · Pri Med
+- [ ] **D8** DANE/TLSA for SMTP (and HTTPS) · passive · Pri Med/Low
+- [ ] **D9** SPF / DMARC policy · passive · Pri Med
+- [ ] **D10** HTTPS/SVCB record: ALPN, ECH config · passive · Pri Low
+- [ ] **D12** HSTS preload list status (hstspreload.org API; confirm endpoint) · passive (third-party) · Pri Med
+- [ ] **D13** security.txt, BIMI VMC · passive · Pri Low
+
+## Phase 4: Application layer deep
+
+- [ ] **H3b** JWT discovery across bodies, JS and storage (completes H3) · passive · Pri High
+- [ ] **H5** Session-token heuristics on a small sample: charset/bit length, fixed positions, sequential/timestamp/user-derived, repeated 16-byte blocks (ECB), rotation on login · passive · FP varies · Pri High
+- [ ] **H6** JS bundle secret scan (provider-prefix rules, then keyword + entropy; gitleaks/secretlint rules are MIT) · passive · FP Low–Med · Pri High
+- [ ] **H7** Client-side crypto misuse: hardcoded CryptoJS/WebCrypto keys and IVs, ECB, `Math.random` for tokens · passive · FP Med–High · Pri Med
+- [ ] **H8** Source map exposure (one `.map` per bundle, scan `sourcesContent`) · passive · Pri Med
+- [ ] **H9** Short fixed list of secret-bearing paths (`/.env`, `/.git/config`, `/.git/HEAD`); validate content, not status code · light active · Pri High
+- [ ] **H10** Mixed content and SRI on third-party scripts · passive · Pri Med
+- [ ] **H11** Cache-Control `no-store` on sensitive responses · passive · FP Med · Pri Med
+- [ ] **H12** Hash and ViewState disclosure · passive · FP Med · Pri Med
+- [ ] **H14** Password-field NIST 800-63B-4 conformance (maxlength <64, paste/autofill blocked) · passive · Pri Low–Med
+- [ ] **H16** Reset-email analysis (manual input; current password in email = reversible storage) · passive · Pri Med
+- [ ] **D11** Certificate Transparency discovery via crt.sh (issuers vs CAA, wildcard sprawl, weak keys; rate-limited, cached) · passive (third-party) · Pri High
+- [ ] **T4** CT/SCT compliance (Chrome: 2 or 3 SCTs, ≥2 operators; live log list) · passive · Pri Med
+- [ ] **T5** Revocation info and Must-Staple (missing OCSP alone = INFO) · passive · Pri Med
+- [ ] **T6** SAN/wildcard scope, EKU/KU sanity, validation level, cross-host key reuse · passive · FP Med · Pri Low
+- [ ] **T18** ALPN, HTTP/3/QUIC (Alt-Svc), ECH · passive · Pri Low
+
+## Phase 5: Mobile deep (bytecode and Mach-O analysis)
+
+- [ ] **X6** Library/SDK suppression: `--suppress-package`, built-in allowlist (95% of hits are in bundled SDKs) · Pri Med
+- [ ] **M2** Broken TrustManager / HostnameVerifier / WebView `onReceivedSslError → proceed()` · passive · FP Med · Pri High
+- [ ] **M4** Constant keys, IVs, salts, low PBKDF2 iterations, hardcoded SQLCipher passphrase · passive · FP Med · Pri High
+- [ ] **M7** Secrets catalog + Firebase/GCP config (GCP service-account JSON, Azure keys, Stripe, etc.; verification is opt-in) · passive · Pri High
+- [ ] **M8** RNG misuse, small key sizes, explicit providers · passive · FP Med · Pri Med
+- [ ] **M9** iOS imported symbols (`CCCrypt`, `rand`, `CC_MD5`, `kSecAttrAccessibleAlways*`, `NSFileProtectionNone`); works on FairPlay binaries · passive · Pri Med
+- [ ] **M10** iOS entitlements and provisioning (`get-task-allow`, data protection) · passive · Pri Med
+- [ ] **M12** Embedded TLS/crypto library versions → OSV.dev CVE lookup (`--offline` to skip) · passive (public lookup) · FP Med · Pri Med
+- [ ] **M13** Cross-platform extraction: Flutter `libapp.so`, React Native bundle/Hermes, Xamarin DLLs, Cordova/Capacitor · passive · Pri Med
+- [ ] **M14** WebView settings combination (JS + `addJavascriptInterface` + file access, mixed content) · passive · Pri Med
+- [ ] **M16** Pinning presence (OkHttp, TrustKit, Alamofire) and Keystore posture; absence = INFO · passive · Pri Low
+
+## Phase 6: Opt-in and active (never in default runs)
+
+Name and reference only; no exploit code in this repo. Require `--intrusive` (and an explicit authorization flag).
+
+- [ ] **T15** TLS 1.3 0-RTT / early data acceptance · opt-in · Pri Med
+- [ ] **T19** SSH post-quantum key exchange, STARTTLS services (IMAP, POP3, LDAP, DB ports) · opt-in · Pri Low–Med
+- [ ] **T20** Client-initiated renegotiation (one attempt only) · mildly INTRUSIVE · Pri Med
+- [ ] **O1** Delegate Heartbleed / CCS injection / ROBOT confirmation to sslyze (optional extra) · INTRUSIVE
+- [ ] **O2** Live OCSP/CRL revocation queries (`--phone-out`) · light active
+- [ ] **O3** TLS sweep of CT-discovered subdomains (`--active-subdomains` + scope regex) · light active
+- [ ] **O4** Live verification of found keys / open Firebase DBs · INTRUSIVE
+
+---
+
+## Before encoding: unverified claims
+
+From the research report; confirm against primary sources before turning into rules.
+
+- [ ] Chrome distrust of P-256 CA keys in 2027 (single secondary source: do not encode yet)
+- [ ] eMudhra compromise details (Oct 2026)
+- [ ] DNSSEC RSA key-size thresholds, NSEC3 parameters (RFC 9276), PBKDF2 iteration guidance
+- [ ] API names: `SSLSocket.get_unverified_chain`, androguard 4.x, LIEF; hstspreload `preloadable` endpoint
+- [ ] CVE IDs (Ticketbleed, Opossum) and WSTG/CWE mappings
+- [ ] Licenses marked "confirm" in the report's dependency table
