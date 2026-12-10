@@ -489,7 +489,7 @@ def _headers(raw: str) -> http.client.HTTPMessage:
 def _fake_http(monkeypatch, https=None, plain=None, paths=None):
     """https/plain: (status, header text[, body]) or an Exception to raise, for "/".
     paths: {path: spec} for other HTTPS paths; anything else is a 404."""
-    def fake(host, port, path="/", tls=True, cafile=None, insecure=True):
+    def fake(host, port, path="/", tls=True, cafile=None, insecure=True, max_bytes=None):
         if path != "/":
             spec = (paths or {}).get(path, (404, ""))
         else:
@@ -3911,3 +3911,124 @@ def test_bimi(monkeypatch):
     assert statuses(bimi(monkeypatch, f"v=BIMI1; l=https://{DOM}/l.svg; a=")) == {"email.bimi": ca.INFO}
     r = bimi(monkeypatch, f"v=BIMI1; l=https://{DOM}/l.svg; a=https://vmc.issuer.example/x.pem")
     assert statuses(r) == {"email.bimi": ca.INFO} and "not fetched" in r.findings[0].detail
+
+
+# ---------------- Phase 4 page assets: H10, H11, H12, H14, H6, H7, H8, H3b ----------------
+# Provider-format test secrets are assembled at runtime so no secret-shaped literal sits in the repo.
+FAKE = {
+    "aws": "AK" + "IA" + "Q3EGRZLUSN7XWPDT",
+    "stripe": "sk" + "_live_" + "4eC39HqLyjWDarjtT1zdp7dc",
+    "github": "gh" + "p_" + "x" * 36,
+    "google": "AI" + "za" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY",
+}
+
+
+def page_assets(monkeypatch, html_body, paths=None, headers="Content-Type: text/html\n", host="h"):
+    _fake_http(monkeypatch, https=(200, headers, html_body), paths=paths or {})
+    r = ca.TargetResult("site", "x")
+    ca.check_page_assets(r, host, 443, f"https://{host}:443/", _headers(headers), html_body.encode(), None, NOW)
+    return r
+
+
+def test_first_party():
+    assert ca._first_party("www.example.test", "cdn.example.test") and ca._first_party("example.test", "a.example.test")
+    assert not ca._first_party("www.example.test", "example.test.evil") and not ca._first_party("h", "cdn.other")
+
+
+def test_mixed_content_and_sri(monkeypatch):
+    body = ('<script src="http://h/app.js"></script><img src="http://h/i.png">'
+            '<script src="https://cdn.other.example/lib.js"></script>'
+            '<script src="https://cdn.other.example/pinned.js" integrity="sha384-x"></script>'
+            '<link rel="stylesheet" href="http://h/s.css">')
+    s = statuses(page_assets(monkeypatch, body))
+    assert s["http.mixed_content"] == ca.WARN and s["http.mixed_content.passive"] == ca.INFO
+    assert s["http.sri"] == ca.INFO
+
+
+@pytest.mark.parametrize("hdr,expected", [
+    ("Set-Cookie: sessionid=1; Secure\nCache-Control: public, max-age=600\n", ca.WARN),
+    ("Set-Cookie: sessionid=1; Secure\n", ca.INFO),
+    ("Set-Cookie: sessionid=1; Secure\nCache-Control: private\n", ca.INFO),
+    ("Set-Cookie: sessionid=1; Secure\nCache-Control: no-store\n", None),
+    ("Set-Cookie: theme=dark\nCache-Control: public, max-age=600\n", None),     # not a session cookie
+])
+def test_cache_control(hdr, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_cache_control(r, _headers(hdr))
+    assert statuses(r).get("http.cache_control") == expected
+
+
+def test_hash_and_viewstate_disclosure(monkeypatch):
+    bcrypt = "$2b$12$" + "a" * 53
+    vs = base64.b64encode(b"\xff\x01" + b"secret stuff").decode()
+    body = (f'<p>{bcrypt}</p><script>var user={{"password":"{"ab12" * 16}"}}</script>'
+            f'<input type="hidden" name="__VIEWSTATE" value="{vs}">')
+    r = page_assets(monkeypatch, body)
+    s = statuses(r)
+    assert s["http.hash_disclosure"] == ca.WARN and s["http.hash_disclosure.hex"] == ca.INFO
+    assert s["http.viewstate"] == ca.INFO
+    assert bcrypt not in " ".join(f.detail for f in r.findings)
+
+
+def test_password_fields(monkeypatch):
+    body = ('<form method="post"><input type="password" name="pw" maxlength="12" autocomplete="off">'
+            '<input type="password" name="pw2" maxlength="128" onpaste="return false"></form>')
+    s = statuses(page_assets(monkeypatch, body))
+    assert s == {"http.password_field.pw": ca.WARN, "http.password_field.pw.managers": ca.INFO,
+                 "http.password_field.pw2.managers": ca.INFO}
+    assert statuses(page_assets(monkeypatch, '<input type="password" name="p" maxlength="64">')) == {}
+
+
+def test_scan_secrets_masks_values():
+    text = (f'const a="{FAKE["aws"]}"; s="{FAKE["stripe"]}"; g="{FAKE["github"]}"; k="{FAKE["google"]}";'
+            f'var cfg={{apiKey:"Zq8vR2mXc9LpT4wNb7Yk"}}; var x={{password:"changeme123456789"}};')
+    found = {rid: (st, val) for rid, st, _, val in ca.scan_secrets(text)}
+    assert found["aws_key"][0] == ca.FAIL and found["stripe_secret"][0] == ca.FAIL
+    assert found["github_token"][0] == ca.FAIL and found["google_api_key"][0] == ca.INFO
+    assert found["generic_secret"][0] == ca.WARN            # high-entropy apiKey; "changeme..." is a stopword
+    assert sum(1 for rid, *_ in ca.scan_secrets(text) if rid == "generic_secret") == 1
+    for v in FAKE.values():
+        assert all(v not in val for _, val in found.values())
+
+
+@pytest.mark.parametrize("js,rid,status", [
+    ('CryptoJS.AES.encrypt(data, "my-static-key-123")', "cryptojs_literal_key", ca.WARN),
+    ("CryptoJS.TripleDES.encrypt(m, k)", "cryptojs_weak_cipher", ca.WARN),
+    ("{mode: CryptoJS.mode.ECB, padding: p}", "cryptojs_ecb", ca.WARN),
+    ('{iv: CryptoJS.enc.Utf8.parse("0000000000000000")}', "cryptojs_literal_iv", ca.WARN),
+    ('crypto.subtle.importKey("raw", new TextEncoder().encode("k"), "AES-GCM")', "webcrypto_literal_key", ca.WARN),
+    ("var token = Math.random().toString(36)", "math_random_token", ca.INFO),
+])
+def test_client_crypto(js, rid, status):
+    hits = {r: (st, snip) for r, st, _, snip in ca.scan_client_crypto(js)}
+    assert hits[rid][0] == status
+    assert "my-static-key-123" not in hits[rid][1]
+
+
+def test_math_random_without_token_context_is_ignored():
+    assert ca.scan_client_crypto("var x = Math.random() * width;") == []
+
+
+def test_scripts_sourcemaps_and_jwts(monkeypatch):
+    tok = jwt({"alg": "none"}, GOOD_CLAIMS, sig="")
+    app = f'var k="{FAKE["aws"]}"; var t="{tok}";\n//# sourceMappingURL=app.js.map'
+    smap = json.dumps({"version": 3, "sources": ["src/a.ts"], "sourcesContent": [f'const s = "{FAKE["stripe"]}";']})
+    body = ('<script src="/static/app.js"></script><script src="https://cdn.other.example/x.js"></script>'
+            '<script src="/static/lib.js"></script>')
+    r = page_assets(monkeypatch, body, paths={"/static/app.js": (200, "", app), "/static/app.js.map": (200, "", smap),
+                                              "/static/lib.js": (200, "", "function f(){}"),
+                                              "/static/lib.js.map": (404, "")})
+    s = statuses(r)
+    assert s["http.js_secret.aws_key"] == ca.FAIL and s["http.js_secret.stripe_secret"] == ca.FAIL
+    assert s["http.sourcemap"] == ca.WARN and s["jwt.alg_none"] == ca.FAIL
+    assert "2 first-party script(s)" in next(f.detail for f in r.findings if f.check == "http.js_scan")
+    stripe = next(f.detail for f in r.findings if f.check == "http.js_secret.stripe_secret")
+    assert "source map https://h:443/static/app.js.map" in stripe and FAKE["stripe"] not in stripe
+
+
+def test_script_cap_and_third_party_not_fetched(monkeypatch):
+    asked = []
+    monkeypatch.setattr(ca, "fetch_url", lambda url, cafile=None, max_bytes=None: asked.append(url) or (404, _headers(""), b""))
+    body = "".join(f'<script src="/s{i}.js"></script>' for i in range(30)) + '<script src="https://evil.example/e.js"></script>'
+    page_assets(monkeypatch, body)
+    assert len(asked) == ca.MAX_SCRIPTS and not any("evil" in u for u in asked)

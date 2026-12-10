@@ -19,6 +19,7 @@ import html.parser
 import base64
 import http.client
 import json
+import math
 import operator
 import os
 import plistlib
@@ -117,6 +118,18 @@ REFS: dict[str, list[str]] = {
     "email.smtp":     ["CWE-319", "RFC 3207"],
     "email.dane":     ["RFC 7672"],
     "http.security_txt": ["RFC 9116"],
+    "http.mixed_content": ["CWE-319"],
+    "http.sri":       ["CWE-829"],
+    "http.cache_control": ["CWE-525"],
+    "http.hash_disclosure": ["CWE-200"],
+    "http.viewstate": ["CWE-200"],
+    "http.password_field": ["NIST SP 800-63B"],
+    "http.js_secret": ["CWE-798"],
+    "http.client_crypto": ["CWE-321"],
+    "http.client_crypto.math_random_token": ["CWE-338"],
+    "http.client_crypto.cryptojs_ecb": ["CWE-327"],
+    "http.client_crypto.cryptojs_weak_cipher": ["CWE-327"],
+    "http.sourcemap": ["CWE-540"],
     "http.hsts_preload_list": ["WSTG-CONF-07"],
     "dns.https_rr":   ["RFC 9460"],
     "dns.ech":        ["RFC 9848"],
@@ -1539,7 +1552,7 @@ def check_pq(res, host, port, openssl_bin="openssl", profile=None, groups=None):
         prof.apply_rules(res, "pq.hybrid_kex", hybrid=False)
 
 
-def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
+def _http(host, port, path="/", tls=True, cafile=None, insecure=True, max_bytes=None):
     if tls:
         ctx = _probe_ctx(cafile, verify=not insecure)
         conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT, context=ctx)
@@ -1549,10 +1562,11 @@ def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
         # Accept-Encoding: gzip lets the BREACH check see whether the server compresses.
         conn.request("GET", path, headers={"User-Agent": f"crypto-audit/{TOOL_VERSION}", "Accept-Encoding": "gzip"})
         r = conn.getresponse()
-        body = r.read(MAX_BODY)
+        cap = max_bytes or MAX_BODY
+        body = r.read(cap)
         if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
             try:
-                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, MAX_BODY)
+                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, cap)
             except zlib.error:
                 body = b""
         return r.status, r.headers, body
@@ -1671,12 +1685,21 @@ def check_header_hygiene(res, headers, body: bytes = b""):
 # H1 credentials over insecure channels (landing page only)
 # --------------------------------------------------------------------------
 class _PageParser(html.parser.HTMLParser):
-    """Forms (action, method, password field) and URLs from links, sources and form actions."""
+    """Forms, URLs, scripts, subresources, password inputs and hidden fields of one HTML page."""
+    _SUBRESOURCE = {"script": "src", "img": "src", "iframe": "src", "audio": "src", "video": "src",
+                    "source": "src", "embed": "src", "object": "data", "track": "src"}
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.forms: list[dict] = []
         self.urls: list[str] = []
         self.base: str | None = None
+        self.scripts: list[dict] = []          # external scripts: src, integrity
+        self.inline_js: list[str] = []
+        self.subresources: list[tuple[str, str]] = []   # (tag, url)
+        self.password_inputs: list[dict] = []
+        self.hidden: dict[str, str] = {}
+        self._in_script = False
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -1686,11 +1709,36 @@ class _PageParser(html.parser.HTMLParser):
             self.forms.append({"action": a.get("action", ""), "method": a.get("method", "").lower(), "password": False})
             if a.get("action"):
                 self.urls.append(a["action"])
-        elif tag == "input" and a.get("type", "").lower() == "password" and self.forms:
-            self.forms[-1]["password"] = True
+        elif tag == "input":
+            t = a.get("type", "").lower()
+            if t == "password":
+                self.password_inputs.append(a)
+                if self.forms:
+                    self.forms[-1]["password"] = True
+            elif t == "hidden" and a.get("name"):
+                self.hidden.setdefault(a["name"], a.get("value", ""))
         for k in ("href", "src", "action", "formaction"):
             if tag != "form" and a.get(k):
                 self.urls.append(a[k])
+        if tag == "script":
+            if a.get("src"):
+                self.scripts.append({"src": a["src"], "integrity": a.get("integrity", "")})
+            else:
+                self._in_script = True
+                self.inline_js.append("")
+        attr = self._SUBRESOURCE.get(tag)
+        if attr and a.get(attr):
+            self.subresources.append((tag, a[attr]))
+        if tag == "link" and a.get("href") and "stylesheet" in a.get("rel", "").lower():
+            self.subresources.append(("link", a["href"]))
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data):
+        if self._in_script and self.inline_js:
+            self.inline_js[-1] += data
 
 
 SENSITIVE_PARAMS = {"password", "passwd", "pwd", "pass", "token", "access_token", "id_token", "refresh_token",
@@ -2035,6 +2083,247 @@ def check_hsts_preload_list(res, host: str, hsts: str | None):
                 + (": the header asks for preload, submit it at hstspreload.org" if "preload" in d else ""))
 
 
+# --------------------------------------------------------------------------
+# Phase 4 page assets: H10 mixed content/SRI, H11 Cache-Control, H12 hashes/ViewState,
+# H14 password fields, H6 secrets, H7 client-side crypto, H8 source maps, H3b JWTs in JS
+# --------------------------------------------------------------------------
+MAX_SCRIPTS = 15
+MAX_SCRIPT_BYTES = 5 * 1024 * 1024
+# (id, status, regex, label). Prefix rules: the provider format itself identifies the secret.
+WEB_SECRET_RULES = [
+    ("aws_key", FAIL, re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "AWS access key ID"),
+    ("stripe_secret", FAIL, re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"), "Stripe secret/restricted key"),
+    ("github_token", FAIL, re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"), "GitHub token"),
+    ("slack_token", FAIL, re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "Slack token"),
+    ("slack_webhook", FAIL, re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"),
+     "Slack incoming webhook"),
+    ("openai_key", FAIL, re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"),
+     "OpenAI API key"),
+    ("anthropic_key", FAIL, re.compile(r"\bsk-ant-[a-z]+\d*-[A-Za-z0-9_-]{20,}"), "Anthropic API key"),
+    ("private_key", FAIL, re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"), "Private key"),
+    ("google_api_key", INFO, re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "Google API key (meant for browsers; "
+     "check its API and referrer restrictions)"),
+    ("stripe_publishable", INFO, re.compile(r"\bpk_live_[0-9A-Za-z]{20,}\b"), "Stripe publishable key (public by design)"),
+    ("sentry_dsn", INFO, re.compile(r"https://[0-9a-f]{32}@[a-z0-9.-]*sentry\.io/\d+"), "Sentry DSN (public by design)"),
+]
+_GENERIC_SECRET = re.compile(r"""(?i)(?:api[_-]?key|apikey|secret|client[_-]?secret|access[_-]?token|auth[_-]?token|"""
+                             r"""private[_-]?key|password|passwd)["']?\s*[:=]\s*["']([^"'\s]{16,128})["']""")
+_STOPWORDS = re.compile(r"(?i)example|placeholder|your[_-]|xxxx|changeme|undefined|null|true|false|\$\{|process\.env|"
+                        r"password|secret|token|<|>|\*{3}")
+CLIENT_CRYPTO_RULES = [
+    ("cryptojs_literal_key", WARN, re.compile(r"CryptoJS\.(?:AES|DES|TripleDES|RC4|Rabbit)\.(?:en|de)crypt\(\s*[^,()]{1,200},"
+                                               r"\s*['\"][^'\"]{4,}['\"]"),
+     "CryptoJS call with a literal key: every visitor has the key (CWE-321)"),
+    ("cryptojs_weak_cipher", WARN, re.compile(r"CryptoJS\.(?:DES|TripleDES|RC4|RC4Drop)\.(?:en|de)crypt\("),
+     "CryptoJS DES/3DES/RC4 (broken or legacy cipher)"),
+    ("cryptojs_ecb", WARN, re.compile(r"mode\s*:\s*CryptoJS\.mode\.ECB"), "CryptoJS ECB mode (CWE-327)"),
+    ("cryptojs_literal_iv", WARN, re.compile(r"iv\s*:\s*CryptoJS\.enc\.(?:Utf8|Hex|Base64|Latin1)\.parse\(\s*['\"]"),
+     "Literal (fixed) IV"),
+    ("webcrypto_literal_key", WARN, re.compile(r"(?:crypto\.)?subtle\.importKey\(\s*['\"]raw['\"]\s*,\s*(?:new\s+TextEncoder\(\)"
+                                                r"\.encode\(\s*['\"]|Uint8Array\.from\(\s*\[|new\s+Uint8Array\(\s*\[)"),
+     "WebCrypto importKey with a literal raw key (CWE-321)"),
+    ("weak_hash_password", INFO, re.compile(r"(?i)CryptoJS\.(?:MD5|SHA1)\([^)]{0,60}(?:pass|pwd)"),
+     "MD5/SHA-1 over a password in the browser"),
+    ("math_random_token", INFO, re.compile(r"(?i)(?:token|nonce|otp|secret|salt|csrf|session|key)\w*\s*[:=][^;\n]{0,80}"
+                                           r"Math\.random\(\)|Math\.random\(\)[^;\n]{0,80}(?:token|nonce|otp|secret|salt|csrf)"),
+     "Math.random() used near a token/nonce/secret (not cryptographically secure, CWE-338)"),
+]
+
+
+def _shannon(s: str) -> float:
+    if not s:
+        return 0.0
+    from collections import Counter
+    n = len(s)
+    return -sum(c / n * math.log2(c / n) for c in Counter(s).values())
+
+
+def scan_secrets(text: str) -> list[tuple[str, str, str, str]]:
+    """[(rule id, status, label, redacted value)] for one text blob; values never leave unredacted."""
+    out, seen = [], set()
+    for rid, st, rx, label in WEB_SECRET_RULES:
+        for m in rx.finditer(text):
+            v = m.group(0)
+            if v not in seen:
+                seen.add(v)
+                out.append((rid, st, label, redact(v)))
+    for m in _GENERIC_SECRET.finditer(text):
+        v = m.group(1)
+        if v in seen or _STOPWORDS.search(v) or _shannon(v) < 3.5 or re.fullmatch(r"[a-z]+|[A-Z_]+|[\d.]+", v):
+            continue
+        seen.add(v)
+        out.append(("generic_secret", WARN, "Secret-like value assigned to a key/secret/password name", redact(v)))
+    return out
+
+
+def scan_client_crypto(text: str) -> list[tuple[str, str, str, str]]:
+    out = []
+    for rid, st, rx, label in CLIENT_CRYPTO_RULES:
+        m = rx.search(text)
+        if m:
+            snippet = re.sub(r"(['\"])[^'\"]{4,}\1", r"\1…\1", m.group(0))[:120]  # literals masked
+            out.append((rid, st, label, snippet))
+    return out
+
+
+def _first_party(site_host: str, url_host: str) -> bool:
+    site, h = site_host.lower(), (url_host or "").lower()
+    bases = {site} | ({site[4:]} if site.startswith("www.") else set())
+    return any(h == b or h.endswith("." + b) for b in bases)
+
+
+def fetch_url(url: str, cafile=None, max_bytes=MAX_BODY):
+    u = urllib.parse.urlsplit(url)
+    tls = u.scheme == "https"
+    return _http(u.hostname, u.port or (443 if tls else 80), (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                 tls=tls, cafile=cafile, insecure=True, max_bytes=max_bytes)
+
+
+def check_mixed_content_sri(res, page: _PageParser, base: str, site_host: str):
+    active, passive, no_sri = set(), set(), set()
+    for tag, raw in page.subresources:
+        url = urllib.parse.urljoin(base, raw)
+        if urllib.parse.urlsplit(url).scheme == "http":
+            (active if tag in ("script", "iframe", "link", "object", "embed") else passive).add(url)
+    for sc in page.scripts:
+        url = urllib.parse.urljoin(base, sc["src"])
+        u = urllib.parse.urlsplit(url)
+        if u.scheme in ("http", "https") and not _first_party(site_host, u.hostname) and not sc["integrity"]:
+            no_sri.add(u.hostname)
+    if active:
+        res.add("http.mixed_content", WARN, f"Active mixed content (blocked by browsers, so the page breaks; "
+                f"exposed to tampering in old clients): {', '.join(sorted(active)[:5])}", "Load every script, frame "
+                "and stylesheet over https.")
+    if passive:
+        res.add("http.mixed_content.passive", INFO, f"Passive mixed content (images/media over http): "
+                f"{', '.join(sorted(passive)[:5])}", "Use https URLs.")
+    if no_sri:
+        res.add("http.sri", INFO, f"Third-party scripts without Subresource Integrity from: {', '.join(sorted(no_sri))}",
+                "Add integrity= hashes to pinned third-party scripts (not possible for self-updating ones).")
+
+
+def check_cache_control(res, headers):
+    cookies = [parse_set_cookie(c)[0] for c in headers.get_all("Set-Cookie") or []]
+    session = [c for c in cookies if SESSION_COOKIE_RE.search(re.sub(r"^__(?:Host|Secure)-", "", c))
+               or c.lower() in DEFAULT_SESSION_NAMES]
+    if not session:
+        return
+    cc = (headers.get("Cache-Control") or "").lower()
+    if "no-store" in cc:
+        return
+    m = re.search(r"(?:s-maxage|max-age)\s*=\s*(\d+)", cc)
+    cacheable = "public" in cc or "s-maxage" in cc or (m and int(m.group(1)) > 0 and "private" not in cc)
+    if cacheable:
+        res.add("http.cache_control", WARN, f"Response setting session cookie(s) {', '.join(session)} is marked "
+                f"cacheable (Cache-Control: {cc}): shared caches may store it and hand the cookie to other users",
+                "Send Cache-Control: no-store on responses that set or need session cookies.")
+    else:
+        res.add("http.cache_control", INFO, f"Response setting session cookie(s) {', '.join(session)} lacks "
+                f"Cache-Control: no-store ({cc or 'header missing'})", "Add Cache-Control: no-store.")
+
+
+_BCRYPT = re.compile(rb"\$2[abxy]?\$\d{2}\$[./A-Za-z0-9]{53}")
+_ARGON2 = re.compile(rb"\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+")
+_HEX_NEAR_PASSWORD = re.compile(rb"(?i)pass(?:word|wd)?[\"'\s:=_a-z]{0,30}[\"']?([0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{32})\b")
+
+
+def check_hash_disclosure(res, body: bytes, page: _PageParser | None):
+    for rx, name in ((_BCRYPT, "bcrypt"), (_ARGON2, "Argon2")):
+        m = rx.search(body)
+        if m:
+            res.add("http.hash_disclosure", WARN, f"{name} password hash in the response: {redact(m.group(0))}",
+                    "Never send password hashes to clients.")
+    m = _HEX_NEAR_PASSWORD.search(body)
+    if m:
+        res.add("http.hash_disclosure.hex", INFO, f"Hex digest next to a password field name: {redact(m.group(1))} "
+                "(may be a hash of a password)", "Check what this value is; never send password hashes to clients.")
+    vs = (page.hidden.get("__VIEWSTATE") if page else None)
+    if vs:
+        try:
+            raw = base64.b64decode(vs + "=" * (-len(vs) % 4))
+        except ValueError:
+            raw = b""
+        if raw[:2] == b"\xff\x01":
+            res.add("http.viewstate", INFO, f"ASP.NET __VIEWSTATE is not encrypted ({len(raw)} bytes readable by "
+                    "anyone)", "Avoid sensitive data in ViewState, or set viewStateEncryptionMode=Always.")
+
+
+def check_password_fields(res, page: _PageParser):
+    for a in page.password_inputs:
+        name = a.get("name") or a.get("id") or "password"
+        ml = a.get("maxlength", "")
+        if ml.isdigit() and int(ml) < 64:
+            res.add(f"http.password_field.{name}", WARN, f"Password field '{name}' has maxlength={ml}: NIST SP "
+                    "800-63B asks verifiers to accept at least 64 characters"
+                    + ("; a limit this low hints at a fixed-width (possibly plaintext) column" if int(ml) <= 16 else ""),
+                    "Allow at least 64 characters (hash server-side; length is irrelevant to storage).")
+        blocked = [x for x in ("onpaste", "oncopy") if re.search(r"return\s+false|preventDefault", a.get(x, ""))]
+        if a.get("autocomplete", "").lower() == "off" or blocked:
+            res.add(f"http.password_field.{name}.managers", INFO, f"Password field '{name}' blocks "
+                    + ("paste" if blocked else "autofill (autocomplete=off)")
+                    + ": NIST SP 800-63B asks verifiers to allow password managers and paste",
+                    "Remove the paste block / autocomplete=off.")
+
+
+def check_page_assets(res, host, port, page_url, headers, body, cafile, now):
+    """Fetch first-party scripts (capped) and their source maps; scan page, scripts and maps."""
+    if not body or not _is_html(headers):
+        return
+    page = parse_page(body)
+    base = urllib.parse.urljoin(page_url, page.base or "")
+    check_mixed_content_sri(res, page, base, host)
+    check_cache_control(res, headers)
+    check_hash_disclosure(res, body, page)
+    check_password_fields(res, page)
+    blobs = [("page (inline scripts)", "\n".join(page.inline_js))]
+    fetched = 0
+    for sc in page.scripts:
+        url = urllib.parse.urljoin(base, sc["src"])
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not _first_party(host, u.hostname) or fetched >= MAX_SCRIPTS:
+            continue
+        fetched += 1
+        try:
+            st, h, js = fetch_url(url, cafile, MAX_SCRIPT_BYTES)
+        except Exception:
+            continue
+        if st != 200 or not js:
+            continue
+        text = js.decode("utf-8", "replace")
+        blobs.append((f"script {url}", text))
+        m = re.search(r"//[#@]\s*sourceMappingURL=(\S+)\s*$", text[-4096:], re.M)
+        map_ref = h.get("SourceMap") or h.get("X-SourceMap") or (m.group(1) if m else None)
+        if map_ref and map_ref.startswith("data:"):
+            continue
+        map_url = urllib.parse.urljoin(url, map_ref) if map_ref else url.split("?")[0] + ".map"
+        if not _first_party(host, urllib.parse.urlsplit(map_url).hostname):
+            continue
+        try:
+            mst, _, mbody = fetch_url(map_url, cafile, MAX_SCRIPT_BYTES)
+            smap = json.loads(mbody) if mst == 200 else None
+        except Exception:
+            smap = None
+        if isinstance(smap, dict) and isinstance(smap.get("sources"), list):
+            contents = [c for c in smap.get("sourcesContent") or [] if isinstance(c, str)]
+            res.add("http.sourcemap", WARN if contents else INFO, f"Source map exposed: {map_url} "
+                    f"({len(smap['sources'])} source files{', with full source code' if contents else ''})",
+                    "Do not deploy .map files publicly (or restrict them to internal users).")
+            blobs.append((f"source map {map_url}", "\n".join(contents)))
+    for where, text in blobs:
+        for rid, st, label, value in scan_secrets(text):
+            res.add(f"http.js_secret.{rid}", st, f"{label} in {where}: {value}",
+                    "Remove it from client code and rotate it; client-side code is public."
+                    if st != INFO else "Confirm it is restricted to its intended use.")
+        for rid, st, label, snippet in scan_client_crypto(text):
+            res.add(f"http.client_crypto.{rid}", st, f"{label} in {where}: {snippet}",
+                    "Do encryption with secrets on the server; use crypto.getRandomValues for tokens.")
+        if not where.startswith("page"):
+            for token, w in find_jwts([(where, text)]):
+                analyze_jwt(res, token, w, now)
+    if fetched:
+        res.add("http.js_scan", INFO, f"Scanned the page, {fetched} first-party script(s) and their source maps")
+
+
 def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     p = profile or BASELINE
     try:
@@ -2077,6 +2366,7 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     check_credentials(res, page_url, headers, body)
     page_urls = parse_page(body).urls if body and _is_html(headers) else []
     check_jwts(res, headers, body, page_urls, p.now)
+    check_page_assets(res, host, port, page_url, headers, body, cafile, p.now)
     check_oidc(res, host, port, cafile)
     check_security_txt(res, host, port, cafile, p.now)
 
