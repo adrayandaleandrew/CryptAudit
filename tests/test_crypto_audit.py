@@ -264,7 +264,9 @@ def test_ipa_ats_insecure(tmp_path):
 def test_ipa_secure(tmp_path):
     p = tmp_path / "b.ipa"
     make_ipa(p, {"CFBundleExecutable": "Demo"}, binary=b"https://api.example.com")
-    assert set(statuses(ca.audit_ipa(str(p))).values()) == {ca.PASS}
+    s = statuses(ca.audit_ipa(str(p)))
+    assert s.pop("ios.ats.pinning") == ca.INFO  # no NSPinnedDomains: optional, reported as a note
+    assert set(s.values()) == {ca.PASS}
 
 
 # ---------------- CLI helpers ----------------
@@ -622,13 +624,13 @@ def test_ats_safe_domain_exception_has_no_findings():
     r = ca.TargetResult("ipa", "x")
     ca.analyze_ats(r, {"NSAppTransportSecurity": {"NSExceptionDomains": {"ok.example.com": {
         "NSIncludesSubdomains": True, "NSExceptionMinimumTLSVersion": "TLSv1.2"}}}})
-    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS}
+    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS, "ios.ats.pinning": ca.INFO}
 
 
 def test_ats_missing_dict_is_secure():
     r = ca.TargetResult("ipa", "x")
     ca.analyze_ats(r, {"NSAppTransportSecurity": None})
-    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS}
+    assert statuses(r) == {"ios.ats.arbitrary": ca.PASS, "ios.ats.pinning": ca.INFO}
 
 
 def test_audit_ipa_bad_file(tmp_path):
@@ -1998,3 +2000,188 @@ def test_audit_apk_runs_signing_checks(tmp_path):
     p = make_signed_apk(tmp_path / "a.apk", v1=v1_files(REL, _RSA2048))
     s = statuses(ca.audit_apk(p))
     assert s["apk.signing.janus"] == ca.FAIL  # minSdk unknown in this fake (manifest unreadable) -> assume old
+
+
+# ---------------- M11: ATS per extension / framework, NSPinnedDomains ----------------
+def make_ipa_tree(path, files):
+    with zipfile.ZipFile(path, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, plistlib.dumps(d, fmt=plistlib.FMT_BINARY) if isinstance(d, dict) else d)
+    return str(path)
+
+
+APP = "Payload/Demo.app"
+INSECURE_ATS = {"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}}
+
+
+def test_appex_and_watch_app_ats_graded_like_the_app(tmp_path):
+    p = make_ipa_tree(tmp_path / "a.ipa", {
+        f"{APP}/Info.plist": {"CFBundleExecutable": "Demo"}, f"{APP}/Demo": b"",
+        f"{APP}/PlugIns/Share.appex/Info.plist": {"CFBundleExecutable": "Share", **INSECURE_ATS},
+        f"{APP}/PlugIns/Share.appex/Share": b"",
+        f"{APP}/Watch/W.app/Info.plist": {"NSAppTransportSecurity": {"NSExceptionDomains": {
+            "old.example.com": {"NSExceptionMinimumTLSVersion": "TLSv1.0"}}}},
+    })
+    r = ca.audit_ipa(p)
+    arb = [f for f in r.findings if f.check == "ios.ats.arbitrary"]
+    assert [f.status for f in arb] == [ca.PASS, ca.FAIL]  # app ok, extension not
+    assert arb[1].detail.startswith("PlugIns/Share.appex:")
+    tls = next(f for f in r.findings if f.check == "ios.ats.tls.old.example.com")
+    assert tls.status == ca.FAIL and tls.detail.startswith("Watch/W.app:") and "MASTG-TEST-0342" in tls.refs
+
+
+def test_framework_ats_keys_are_info_not_fail(tmp_path):
+    p = make_ipa_tree(tmp_path / "a.ipa", {
+        f"{APP}/Info.plist": {"CFBundleExecutable": "Demo"}, f"{APP}/Demo": b"",
+        f"{APP}/Frameworks/Ads.framework/Info.plist": {"NSAppTransportSecurity": {
+            "NSAllowsArbitraryLoads": True,
+            "NSExceptionDomains": {"cdn.ads.example": {"NSExceptionAllowsInsecureHTTPLoads": True}}}},
+        f"{APP}/Frameworks/Ads.framework/Ads.bundle/Info.plist": INSECURE_ATS,  # resource bundle: ignored
+    })
+    r = ca.audit_ipa(p)
+    fw = [f for f in r.findings if f.check == "ios.ats.framework"]
+    assert len(fw) == 1 and fw[0].status == ca.INFO
+    assert "NSAllowsArbitraryLoads" in fw[0].detail and "cdn.ads.example" in fw[0].detail
+    assert all(f.status != ca.FAIL for f in r.findings)
+
+
+@pytest.mark.parametrize("pins,expected", [
+    ({"api.example.com": {"NSPinnedLeafIdentities": [{"SPKI-SHA256-BASE64": "A"}, {"SPKI-SHA256-BASE64": "B"}]}},
+     {"ios.ats.arbitrary": ca.PASS, "ios.ats.pinning": ca.PASS}),
+    ({"api.example.com": {"NSPinnedCAIdentities": [{"SPKI-SHA256-BASE64": "A"}]}},
+     {"ios.ats.arbitrary": ca.PASS, "ios.ats.pinning": ca.PASS, "ios.ats.pin_backup": ca.INFO}),
+    ({"api.example.com": "not a dict"},
+     {"ios.ats.arbitrary": ca.PASS, "ios.ats.pinning": ca.PASS, "ios.ats.pin_backup": ca.INFO}),
+])
+def test_ns_pinned_domains(pins, expected):
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {"NSAppTransportSecurity": {"NSPinnedDomains": pins}})
+    assert statuses(r) == expected
+    if "ios.ats.pinning" in expected:
+        assert "MASTG-TEST-0385" in next(f for f in r.findings if f.check == "ios.ats.pinning").refs
+
+
+def test_extension_without_pinning_adds_no_note():
+    r = ca.TargetResult("ipa", "x")
+    ca.analyze_ats(r, {}, where="PlugIns/X.appex", main=False)
+    assert r.findings == []
+
+
+def test_nested_plist_unreadable_is_inconclusive(tmp_path):
+    p = make_ipa_tree(tmp_path / "a.ipa", {
+        f"{APP}/Info.plist": {"CFBundleExecutable": "Demo"}, f"{APP}/Demo": b"",
+        f"{APP}/PlugIns/Bad.appex/Info.plist": b"\x00garbage",
+    })
+    f = next(f for f in ca.audit_ipa(p).findings if f.check == "ipa.plist")
+    assert f.status == ca.INCONCLUSIVE and "Bad.appex" in f.detail
+
+
+# ---------------- M15 (iOS): nested binaries scanned; SDK-only hits downgraded ----------------
+def test_appex_and_framework_binaries_are_scanned(tmp_path):
+    p = make_ipa_tree(tmp_path / "a.ipa", {
+        f"{APP}/Info.plist": {"CFBundleExecutable": "Demo"}, f"{APP}/Demo": b"clean",
+        f"{APP}/PlugIns/Share.appex/Info.plist": {"CFBundleExecutable": "Share"},
+        f"{APP}/PlugIns/Share.appex/Share": b"\0AKIAABCDEFGHIJKLMNOP\0",
+        f"{APP}/Frameworks/Sdk.framework/Info.plist": {"CFBundleExecutable": "Sdk"},
+        f"{APP}/Frameworks/Sdk.framework/Sdk": b"\0MD5\0-----BEGIN PRIVATE KEY-----\0",
+        f"{APP}/Frameworks/App.framework/Info.plist": {"CFBundleExecutable": "App"},
+        f"{APP}/Frameworks/App.framework/App": b"\0RC4\0",
+    })
+    by = {f.check: f for f in ca.audit_ipa(p).findings}
+    assert by["code.aws_key"].status == ca.FAIL and "Share.appex" in by["code.aws_key"].detail
+    assert by["code.private_key"].status == ca.FAIL          # secrets keep severity inside an SDK
+    assert by["code.md5"].status == ca.INFO and by["code.md5"].detail.startswith("Only in bundled SDK")
+    assert by["code.rc4"].status == ca.FAIL                   # App.framework = the app's own Dart code
+
+
+def test_same_rule_in_app_and_sdk_keeps_app_severity():
+    fs = ca.scan_ipa_blobs({f"{APP}/Demo": b"\0MD5\0", f"{APP}/Frameworks/X.framework/X": b"\0MD5\0"})
+    assert [(f.check, f.status) for f in fs] == [("code.md5", ca.WARN)]
+    assert ca.scan_ipa_blobs({f"{APP}/Demo": b"clean"})[0].check == "code.scan"
+
+
+def test_main_binary_scanned_first_under_size_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(ca, "MAX_SCAN", 200)
+    p = make_ipa_tree(tmp_path / "a.ipa", {
+        f"{APP}/Info.plist": {"CFBundleExecutable": "Demo"},
+        f"{APP}/Demo": b"\0AKIAABCDEFGHIJKLMNOP\0" + b"x" * 150,
+        f"{APP}/a.json": b"{}" * 30, f"{APP}/b.json": b"{}" * 30,
+    })
+    s = statuses(ca.audit_ipa(p))
+    assert s["code.aws_key"] == ca.FAIL and s["code.scan_limit"] == ca.INFO
+
+
+# ---------------- M15 (Android): AAB and split-APK sets ----------------
+def _apk_bytes(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    return buf.getvalue()
+
+
+AES_CALL_DEX = make_code_dex({"run": const_string(0, S["AES"]) + invoke_static(GET_INSTANCE, 0) + RETURN_VOID})
+
+
+def test_aab_scans_dex_and_skips_upload_signature_janus(tmp_path):
+    p = tmp_path / "app.aab"
+    p.write_bytes(_apk_bytes({
+        "BundleConfig.pb": b"\x0a\x00", "base/manifest/AndroidManifest.xml": b"\x0a\x02proto",
+        "base/dex/classes.dex": AES_CALL_DEX, **v1_files(REL, _RSA2048),
+    }))
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["apk.container"] == ca.INFO and s["code.cipher.aes_default"] == ca.FAIL
+    assert not any(k.startswith("apk.signing") for k in s)   # upload key, Play re-signs
+    assert "apk.manifest" not in s and "apk.nsc" not in s
+
+
+def test_apks_set_full_audit_on_base_code_and_signing_on_splits(tmp_path):
+    base = _apk_bytes({"AndroidManifest.xml": b"\x03\x00binary", "classes.dex": AES_CALL_DEX})
+    split = _apk_bytes({"AndroidManifest.xml": b"\x03\x00binary", "classes.dex": make_dex([b"AES/ECB/NoPadding"]),
+                        **v1_files(REL, _RSA2048)})
+    p = tmp_path / "app.apks"
+    p.write_bytes(_apk_bytes({"toc.pb": b"", "splits/base-master.apk": base,
+                              "splits/feature-pay.apk": split}))
+    r = ca.audit_apk(str(p))
+    by = {}
+    for f in r.findings:
+        by.setdefault(f.check, []).append(f)
+    assert by["apk.container"][0].status == ca.INFO and "base splits/base-master.apk" in by["apk.container"][0].detail
+    assert any(f.detail.startswith("[splits/base-master.apk]") for f in by["code.cipher.aes_default"])
+    assert any(f.detail.startswith("[splits/feature-pay.apk]") for f in by["code.ecb"])  # split code is scanned
+    assert any(f.detail.startswith("[splits/feature-pay.apk]") for f in by["apk.signing.janus"])
+    # splits get no manifest checks (stub manifests would give false allowBackup etc.)
+    assert all(f.detail.startswith("[splits/base-master.apk]") for f in by.get("apk.manifest", []))
+
+
+def test_xapk_base_from_manifest_json(tmp_path):
+    base = _apk_bytes({"AndroidManifest.xml": b"x", "classes.dex": make_dex([b"MD5"])})
+    other = _apk_bytes({"AndroidManifest.xml": b"x", "classes.dex": make_dex([b"SHA-256"])})
+    p = tmp_path / "app.xapk"
+    p.write_bytes(_apk_bytes({"manifest.json": json.dumps({"package_name": "com.example.pay"}),
+                              "com.example.pay.apk": base, "config.arm64_v8a.apk": other + b"\0" * 5000}))
+    f = next(f for f in ca.audit_apk(str(p)).findings if f.check == "apk.container")
+    assert "base com.example.pay.apk" in f.detail  # not the larger split
+
+
+def test_apk_set_unreadable_member_is_inconclusive(tmp_path):
+    good = _apk_bytes({"AndroidManifest.xml": b"x", "classes.dex": make_dex([b"MD5"])})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("base.apk", good)
+        z.writestr("split_bad.apk", b"PAYLOAD-THAT-WILL-BE-CORRUPTED")
+    data = bytearray(buf.getvalue())
+    i = data.index(b"PAYLOAD-THAT")
+    data[i] ^= 0xFF  # CRC mismatch on read
+    p = tmp_path / "x.apks"
+    p.write_bytes(bytes(data))
+    fs = [f for f in ca.audit_apk(str(p)).findings if f.check == "apk.container"]
+    assert {f.status for f in fs} == {ca.INFO, ca.INCONCLUSIVE}
+    assert any("split_bad.apk" in f.detail for f in fs if f.status == ca.INCONCLUSIVE)
+
+
+def test_container_detection():
+    assert ca._android_container({"AndroidManifest.xml", "classes.dex"}) == "apk"
+    assert ca._android_container({"AndroidManifest.xml", "assets/inner.apk"}) == "apk"  # an APK shipping an APK
+    assert ca._android_container({"toc.pb", "splits/base-master.apk"}) == "set"
+    assert ca._android_container({"BundleConfig.pb", "base/dex/classes.dex"}) == "aab"

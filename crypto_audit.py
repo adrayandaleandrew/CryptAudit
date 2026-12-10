@@ -42,7 +42,7 @@ PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
 # blocked port, unparseable input). Never reported as PASS, never fails a run.
 # SKIP, by contrast, means the check was not attempted (local tool missing).
 INCONCLUSIVE = "INCONCLUSIVE"
-SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 1, WARN: 2, FAIL: 3}
+SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 2, WARN: 3, FAIL: 4}  # INCONCLUSIVE > INFO: "unknown" outranks a note
 TIMEOUT = 8.0
 
 
@@ -101,6 +101,9 @@ REFS: dict[str, list[str]] = {
     "apk.debuggable": ["CWE-489"],
     "apk.allowBackup": ["MASVS-STORAGE-2"],
     "ios.ats":        ["CWE-319", "MASVS-NETWORK-1"],
+    "ios.ats.tls":    ["CWE-327", "MASVS-NETWORK-1", "MASTG-TEST-0342"],
+    "ios.ats.pinning": ["MASVS-NETWORK-2", "MASTG-TEST-0385"],
+    "ios.ats.pin_backup": ["MASVS-NETWORK-2"],
     "code.http_url":  ["CWE-319", "MASVS-NETWORK-1"],
     "code.ecb":       ["CWE-327", "MASVS-CRYPTO-1"],
     "code.aes_default": ["CWE-327", "MASVS-CRYPTO-1"],
@@ -1003,10 +1006,10 @@ def scan_bytes(blobs: dict[str, bytes]) -> list[Finding]:
     return out
 
 
-def _zip_blobs(z: zipfile.ZipFile, pred, res: TargetResult | None = None) -> dict[str, bytes]:
-    """Read matching members, code (.dex / main binary) first, up to MAX_SCAN bytes."""
+def _zip_blobs(z: zipfile.ZipFile, pred, res: TargetResult | None = None, priority=None) -> dict[str, bytes]:
+    """Read matching members, code first (priority(name), then .dex, then small files), up to MAX_SCAN bytes."""
     infos = [i for i in z.infolist() if not i.is_dir() and pred(i.filename)]
-    infos.sort(key=lambda i: (not i.filename.endswith(".dex"), i.file_size))
+    infos.sort(key=lambda i: (priority(i.filename) if priority else 0, not i.filename.endswith(".dex"), i.file_size))
     blobs, total, skipped = {}, 0, []
     for info in infos:
         if total + info.file_size > MAX_SCAN:
@@ -1409,7 +1412,57 @@ def check_nsc(res, apk, z: zipfile.ZipFile, nsc_attr, *, target_sdk, min_sdk, de
                 today=today, read_anchor=read_anchor, where=path)
 
 
-def audit_apk(path, profile=None):
+def _android_container(names: set[str]) -> str:
+    if "BundleConfig.pb" in names or "base/manifest/AndroidManifest.xml" in names:
+        return "aab"
+    if "AndroidManifest.xml" not in names and any(n.lower().endswith(".apk") for n in names):
+        return "set"  # .apks (bundletool), .xapk, .apkm, zipped split APKs
+    return "apk"
+
+
+def _base_member(z: zipfile.ZipFile, members: list[str]) -> str:
+    try:  # .xapk: manifest.json names the package; base is <package>.apk
+        pkg = json.loads(z.read("manifest.json")).get("package_name")
+        if pkg and f"{pkg}.apk" in members:
+            return f"{pkg}.apk"
+    except (KeyError, ValueError, AttributeError):
+        pass
+    for pref in ("base-master.apk", "base.apk"):
+        hit = [m for m in members if m.rsplit("/", 1)[-1] == pref]
+        if hit:
+            return hit[0]
+    hit = [m for m in members if m.rsplit("/", 1)[-1].startswith("base")]
+    return hit[0] if hit else max(members, key=lambda m: z.getinfo(m).file_size)
+
+
+def _audit_apk_set(path, z: zipfile.ZipFile, profile) -> TargetResult:
+    """Split-APK sets: full audit of the base APK; code and signing checks for each split."""
+    import tempfile
+    res = TargetResult("apk", path)
+    members = sorted(n for n in z.namelist() if n.lower().endswith(".apk"))
+    base = _base_member(z, members)
+    res.add("apk.container", INFO, f"{len(members)} APKs in container; base {base}"
+            + (f", splits: {', '.join(m for m in members if m != base)}" if len(members) > 1 else ""))
+    with tempfile.TemporaryDirectory(prefix="crypto_audit_") as tmp:
+        for i, m in enumerate([base] + [m for m in members if m != base]):
+            dest = os.path.join(tmp, f"{i}.apk")  # never the member's own name (zip-slip)
+            try:
+                with open(dest, "wb") as fh:
+                    fh.write(z.read(m))
+            except (RuntimeError, zipfile.BadZipFile, OSError) as e:  # e.g. encrypted .apkm members
+                res.add("apk.container", INCONCLUSIVE, f"Could not extract {m}: {e}")
+                continue
+            sub = audit_apk(dest, profile, part="full" if m == base else "split")
+            for f in sub.findings:
+                if m != base and f.status == PASS and not f.check.startswith("code."):
+                    continue  # don't repeat the base APK's clean signing results per split
+                f.detail = f"[{m}] {f.detail}"
+                res.findings.append(f)
+    return res
+
+
+def audit_apk(path, profile=None, part="full"):
+    """part: "full" (manifest, NSC, signing, code) or "split" (signing and code only)."""
     p = profile or BASELINE
     res = TargetResult("apk", path)
     try:
@@ -1419,6 +1472,15 @@ def audit_apk(path, profile=None):
         return res
     with z:
         names = set(z.namelist())
+        container = _android_container(names)
+        if container == "set" and part == "full":
+            return _audit_apk_set(path, z, profile)
+        if container == "aab":
+            res.add("apk.container", INFO, "Android App Bundle: manifest and resources are protobuf and were not "
+                    "parsed; dex code was scanned. Its signature is the upload key; Play re-signs installed APKs.",
+                    "For manifest, NSC and signing checks, audit an APK built from it: "
+                    "bundletool build-apks --mode=universal")
+            part = "aab"
         try:
             from androguard.core.apk import APK  # androguard >= 4
         except ImportError:
@@ -1427,7 +1489,9 @@ def audit_apk(path, profile=None):
             except ImportError:
                 APK = None
         apk, msdk = None, None
-        if APK is None:
+        if part != "full":
+            pass  # splits carry stub manifests; AAB manifests are protobuf
+        elif APK is None:
             res.add("apk.manifest", SKIP, "androguard not installed; manifest checks skipped",
                     "pip install androguard")
             if "res/xml/network_security_config.xml" in names:
@@ -1457,7 +1521,8 @@ def audit_apk(path, profile=None):
                     if msdk and msdk < 24:
                         res.findings.append(Finding("apk.cleartext.legacy", f.status,
                                                     f"Android < 7.0 devices (NSC ignored): {f.detail}", f.fix))
-        check_signing(res, path, z, msdk if apk is not None else None)
+        if part != "aab":
+            check_signing(res, path, z, msdk if apk is not None else None)
         blobs = _zip_blobs(z, lambda n: n.endswith(SCAN_EXT) and not n.startswith("META-INF/"), res)
     findings = scan_bytes(blobs)
     calls, parsed, failed = [], 0, []
@@ -1529,11 +1594,31 @@ def audit_ipa(path):
             analyze_ats(res, info)
         exe = info.get("CFBundleExecutable")
         exe_path = f"{app_dir}/{exe}" if exe else None
-        blobs = _zip_blobs(z, lambda n: n.startswith(app_dir + "/") and (n == exe_path or n.endswith(SCAN_EXT)), res)
+        exes = {exe_path} if exe_path else set()
+        nested = sorted({m.group(1) for n in z.namelist()
+                         if (m := re.fullmatch(re.escape(app_dir) + r"/(.+\.(?:app|appex|framework))/Info\.plist", n))})
+        for bdir in nested:
+            label = bdir.rsplit("/", 1)[-1]
+            try:
+                binfo = plistlib.loads(z.read(f"{app_dir}/{bdir}/Info.plist"))
+            except Exception as e:
+                res.add("ipa.plist", INCONCLUSIVE, f"{bdir}/Info.plist unreadable: {e}")
+                continue
+            if not isinstance(binfo, dict):
+                continue
+            if bdir.endswith(".framework"):
+                analyze_framework_ats(res, binfo, label)
+            else:  # app extensions and watch apps run as their own processes with their own ATS
+                analyze_ats(res, binfo, where=bdir, main=False)
+            if binfo.get("CFBundleExecutable"):
+                exes.add(f"{app_dir}/{bdir}/{binfo['CFBundleExecutable']}")
+        rank = lambda n: 0 if n == exe_path else 1 if n in exes else 2  # main binary, nested binaries, rest
+        blobs = _zip_blobs(z, lambda n: n.startswith(app_dir + "/") and (n in exes or n.endswith(SCAN_EXT)), res,
+                           priority=rank)
     encrypted = [n for n, d in blobs.items() if any(macho_encryption(d) or [])]
     for n in encrypted:  # ciphertext: scanning it only produces noise or a false clean
         del blobs[n]
-    findings = scan_bytes(blobs)
+    findings = scan_ipa_blobs(blobs)
     if encrypted:
         res.add("ipa.fairplay", INCONCLUSIVE,
                 f"FairPlay-encrypted binary (cryptid != 0): {', '.join(encrypted)}; its code and strings are "
@@ -1547,24 +1632,94 @@ def audit_ipa(path):
     return res
 
 
-def analyze_ats(res, info: dict):
-    ats = info.get("NSAppTransportSecurity", {}) or {}
+def _ats_dict(info) -> dict:
+    ats = info.get("NSAppTransportSecurity") if isinstance(info, dict) else None
+    return ats if isinstance(ats, dict) else {}
+
+
+def _ats_relaxations(ats: dict) -> list[str]:
+    out = [k for k in ("NSAllowsArbitraryLoads", "NSAllowsArbitraryLoadsInWebContent",
+                       "NSAllowsArbitraryLoadsForMedia", "NSAllowsLocalNetworking") if ats.get(k)]
+    for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
+        if isinstance(cfg, dict) and (cfg.get("NSExceptionAllowsInsecureHTTPLoads")
+                                      or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads")):
+            out.append(f"insecure HTTP for {dom}")
+    return out
+
+
+# Rules about algorithm names and URLs: a hit only inside a third-party framework is
+# SDK code the app may never call, so it is reported as INFO. Secrets and disabled
+# certificate checks keep their severity wherever they are.
+SDK_DOWNGRADE_RULES = {"http_url", "ecb", "aes_default", "des", "rc4", "md5", "sha1"}
+
+
+def _is_sdk_file(name: str) -> bool:
+    """Inside a bundled .framework other than Flutter's App.framework (the app's own Dart code)."""
+    m = re.search(r"/([^/]+)\.framework/", name)
+    return bool(m) and m.group(1) != "App"
+
+
+def scan_ipa_blobs(blobs: dict[str, bytes]) -> list[Finding]:
+    app = {n: d for n, d in blobs.items() if not _is_sdk_file(n)}
+    sdk = {n: d for n, d in blobs.items() if _is_sdk_file(n)}
+    hits = [f for f in scan_bytes(app) if f.check != "code.scan"]
+    seen = {f.check for f in hits}
+    for f in scan_bytes(sdk) if sdk else []:
+        if f.check == "code.scan" or f.check in seen:
+            continue
+        if f.check.removeprefix("code.") in SDK_DOWNGRADE_RULES and f.status in (WARN, FAIL):
+            f = Finding(f.check, INFO, f"Only in bundled SDK frameworks: {f.detail}",
+                        "Usually third-party code; confirm the app does not rely on it.")
+        hits.append(f)
+    return hits or [Finding("code.scan", PASS, f"No risky strings in {len(blobs)} file(s)")]
+
+
+def analyze_ats(res, info: dict, where: str = "", main: bool = True):
+    """ATS for the app or an extension / watch app (each process has its own ATS)."""
+    ats = _ats_dict(info)
+    pre = f"{where}: " if where else ""
     if ats.get("NSAllowsArbitraryLoads"):
-        res.add("ios.ats.arbitrary", FAIL, "NSAllowsArbitraryLoads=true (ATS disabled)",
+        res.add("ios.ats.arbitrary", FAIL, f"{pre}NSAllowsArbitraryLoads=true (ATS disabled)",
                 "Remove NSAllowsArbitraryLoads; use per-domain exceptions only if unavoidable.")
-    else:
+    elif main:
         res.add("ios.ats.arbitrary", PASS, "ATS enabled globally")
     for k in ("NSAllowsArbitraryLoadsInWebContent", "NSAllowsArbitraryLoadsForMedia"):
         if ats.get(k):
-            res.add(f"ios.ats.{k}", WARN, f"{k}=true", "Remove unless strictly required.")
+            res.add(f"ios.ats.{k}", WARN, f"{pre}{k}=true", "Remove unless strictly required.")
     for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
+        if not isinstance(cfg, dict):
+            continue
         if cfg.get("NSExceptionAllowsInsecureHTTPLoads") or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads"):
-            res.add(f"ios.ats.domain.{dom}", FAIL, f"Insecure HTTP allowed for {dom}", "Serve the domain over HTTPS.")
+            res.add(f"ios.ats.domain.{dom}", FAIL, f"{pre}Insecure HTTP allowed for {dom}",
+                    "Serve the domain over HTTPS.")
         mv = cfg.get("NSExceptionMinimumTLSVersion") or cfg.get("NSTemporaryExceptionMinimumTLSVersion")
         if mv in ("TLSv1.0", "TLSv1.1"):
-            res.add(f"ios.ats.tls.{dom}", FAIL, f"Minimum TLS {mv} for {dom}", "Require TLS 1.2+.")
+            res.add(f"ios.ats.tls.{dom}", FAIL, f"{pre}Minimum TLS {mv} for {dom}", "Require TLS 1.2+.")
         if cfg.get("NSExceptionRequiresForwardSecrecy") is False:
-            res.add(f"ios.ats.fs.{dom}", WARN, f"Forward secrecy not required for {dom}", "Remove the exception.")
+            res.add(f"ios.ats.fs.{dom}", WARN, f"{pre}Forward secrecy not required for {dom}", "Remove the exception.")
+
+    pinned = ats.get("NSPinnedDomains") or {}
+    if isinstance(pinned, dict) and pinned:
+        res.add("ios.ats.pinning", PASS, f"{pre}NSPinnedDomains pins: {', '.join(sorted(pinned))}")
+        for dom, cfg in pinned.items():
+            cfg = cfg if isinstance(cfg, dict) else {}
+            n = len(cfg.get("NSPinnedLeafIdentities") or []) + len(cfg.get("NSPinnedCAIdentities") or [])
+            if n < 2:
+                res.add("ios.ats.pin_backup", INFO, f"{pre}NSPinnedDomains {dom} has {n} identity(ies) and no backup",
+                        "Pin a second key or the issuing CA as a backup.")
+    elif main:
+        res.add("ios.ats.pinning", INFO, "No NSPinnedDomains (pinning may still be implemented in code)",
+                "Consider NSPinnedDomains (iOS 14+) for your own API domains.")
+
+
+def analyze_framework_ats(res, info: dict, label: str):
+    """iOS applies ATS per process from the app's (or extension's) Info.plist; keys in a
+    framework's Info.plist are ignored. Report them as a hint, not a finding against the app."""
+    relax = _ats_relaxations(_ats_dict(info))
+    if relax:
+        res.add("ios.ats.framework", INFO, f"{label} declares ATS relaxations ({', '.join(relax)}); iOS ignores "
+                "them in a framework, but the SDK may expect the app to add them",
+                "Check the app's own Info.plist does not copy these exceptions.")
 
 
 # --------------------------------------------------------------------------
