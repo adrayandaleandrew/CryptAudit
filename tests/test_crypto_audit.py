@@ -225,8 +225,10 @@ def test_audit_apk_zip(tmp_path):
         z.writestr("AndroidManifest.xml", b"\x03\x00binary")
         z.writestr("classes.dex", make_dex([b"AES/ECB/NoPadding", b"http://staging.example.com"]))
     s = statuses(ca.audit_apk(str(p)))
-    assert s["code.ecb"] == ca.FAIL and s["code.http_url"] == ca.WARN and s["apk.nsc"] == ca.INFO
-    assert "apk.manifest" in s  # SKIP (no androguard) or WARN (parse fail on fake manifest)
+    assert s["code.ecb"] == ca.FAIL and s["code.http_url"] == ca.WARN
+    assert "apk.manifest" in s  # SKIP (no androguard) or INCONCLUSIVE (parse fail on fake manifest)
+    # unreadable manifest: whether an NSC is referenced is unknown, never a guess
+    assert s.get("apk.nsc") in (ca.INCONCLUSIVE, None)
 
 
 def test_audit_apk_bad_file(tmp_path):
@@ -662,7 +664,8 @@ def test_audit_apk_with_nsc_file(tmp_path):
         z.writestr("res/xml/network_security_config.xml", b"<network-security-config/>")
         z.writestr("classes.dex", make_dex([b"AES/GCM/NoPadding"]))
     s = statuses(ca.audit_apk(str(p)))
-    assert s["apk.nsc"] == ca.PASS and s["code.scan"] == ca.PASS
+    # an NSC only applies if the manifest references it, which can't be read here
+    assert s["apk.nsc"] in (ca.INCONCLUSIVE, ca.SKIP) and s["code.scan"] == ca.PASS
 
 
 def test_audit_apk_ignores_meta_inf(tmp_path):
@@ -1077,7 +1080,7 @@ def test_operational_results_have_no_refs(check):
 
 def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
-                    r"|NIST IR 8547|MASVS-[A-Z]+-\d)$")
+                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4})$")
     for key, refs in ca.REFS.items():
         # an empty list is an explicit "no refs" override of a broader prefix
         assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
@@ -1555,3 +1558,281 @@ def test_apk_without_cipher_calls_passes_and_bad_dex_is_inconclusive(tmp_path):
     by = [f for f in r.findings if f.check == "code.cipher"]
     assert {f.status for f in by} == {ca.PASS, ca.INCONCLUSIVE}
     assert any("classes2.dex" in f.detail for f in by)
+
+
+# ---------------- M1: Network Security Config ----------------
+TODAY = dt.date(2026, 12, 10)
+
+
+def nsc(xml, target_sdk=34, min_sdk=26, debuggable=False, anchors=None):
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_nsc(r, ET.fromstring(xml), target_sdk=target_sdk, min_sdk=min_sdk, debuggable=debuggable,
+                   today=TODAY, read_anchor=lambda src: (anchors or {}).get(src))
+    return r
+
+
+def nsc_by(r):
+    out = {}
+    for f in r.findings:
+        out.setdefault(f.check, []).append(f)
+    return out
+
+
+def test_nsc_secure_config():
+    r = nsc("""<network-security-config>
+      <base-config cleartextTrafficPermitted="false">
+        <trust-anchors><certificates src="system"/></trust-anchors>
+      </base-config>
+      <domain-config><domain includeSubdomains="true">api.example.com</domain>
+        <pin-set expiration="2027-06-01"><pin digest="SHA-256">AAAA</pin><pin digest="SHA-256">BBBB</pin></pin-set>
+      </domain-config>
+    </network-security-config>""")
+    assert statuses(r) == {"apk.cleartext": ca.PASS, "nsc.pinning": ca.PASS}
+    assert "api.example.com/*" in nsc_by(r)["nsc.pinning"][0].detail
+
+
+@pytest.mark.parametrize("xml,tsdk,expected", [
+    ('<network-security-config><base-config cleartextTrafficPermitted="true"/></network-security-config>', 34, ca.FAIL),
+    ("<network-security-config/>", 27, ca.FAIL),   # default for targetSdk < 28 is cleartext on
+    ("<network-security-config/>", 28, ca.PASS),
+    ('<network-security-config><base-config cleartextTrafficPermitted="false"/></network-security-config>', 23, ca.PASS),
+])
+def test_nsc_base_cleartext(xml, tsdk, expected):
+    assert statuses(nsc(xml, target_sdk=tsdk))["apk.cleartext"] == expected
+
+
+def test_nsc_cleartext_domains_inherit_through_nesting():
+    r = nsc("""<network-security-config>
+      <domain-config cleartextTrafficPermitted="true"><domain>legacy.example.com</domain>
+        <domain-config><domain>inner.legacy.example.com</domain></domain-config>
+        <domain-config cleartextTrafficPermitted="false"><domain>secure.legacy.example.com</domain></domain-config>
+      </domain-config>
+      <domain-config><domain>api.example.com</domain></domain-config>
+    </network-security-config>""")
+    f = nsc_by(r)["nsc.cleartext_domains"][0]
+    assert f.status == ca.WARN
+    assert "legacy.example.com" in f.detail and "inner.legacy.example.com" in f.detail
+    assert "secure.legacy" not in f.detail and "api.example.com" not in f.detail
+    assert "MASTG-TEST-0235" in f.refs
+
+
+def test_nsc_user_ca_and_override_pins_outside_debug():
+    r = nsc("""<network-security-config>
+      <base-config><trust-anchors><certificates src="system"/><certificates src="user"/></trust-anchors></base-config>
+      <domain-config><domain>api.example.com</domain>
+        <trust-anchors><certificates src="system" overridePins="true"/></trust-anchors>
+      </domain-config>
+    </network-security-config>""")
+    s = nsc_by(r)
+    assert s["nsc.user_ca"][0].status == ca.FAIL and "base-config" in s["nsc.user_ca"][0].detail
+    assert s["nsc.override_pins"][0].status == ca.FAIL and "api.example.com" in s["nsc.override_pins"][0].detail
+
+
+@pytest.mark.parametrize("debuggable,expected", [(True, ca.FAIL), (False, ca.INFO)])
+def test_nsc_debug_overrides(debuggable, expected):
+    r = nsc("""<network-security-config><debug-overrides>
+      <trust-anchors><certificates src="user"/></trust-anchors></debug-overrides></network-security-config>""",
+            debuggable=debuggable)
+    s = statuses(r)
+    assert s["nsc.debug_overrides"] == expected
+    assert "nsc.user_ca" not in s  # user CAs inside debug-overrides are the sanctioned pattern
+
+
+def test_nsc_pin_expired_and_single_pin():
+    r = nsc("""<network-security-config><domain-config><domain>api.example.com</domain>
+      <pin-set expiration="2026-01-01"><pin digest="SHA-256">AAAA</pin></pin-set>
+    </domain-config></network-security-config>""")
+    s = statuses(r)
+    assert s["nsc.pin_expired"] == ca.WARN and s["nsc.pin_backup"] == ca.INFO and s["nsc.pinning"] == ca.PASS
+    assert "MASTG-TEST-0243" in nsc_by(r)["nsc.pin_expired"][0].refs
+
+
+def test_nsc_bad_pin_expiration_is_inconclusive():
+    r = nsc("""<network-security-config><domain-config><domain>a.example</domain>
+      <pin-set expiration="soon"><pin digest="SHA-256">A</pin><pin digest="SHA-256">B</pin></pin-set>
+    </domain-config></network-security-config>""")
+    assert statuses(r)["nsc.pin_expired"] == ca.INCONCLUSIVE
+
+
+def test_nsc_no_pinning_is_info():
+    assert statuses(nsc("<network-security-config/>"))["nsc.pinning"] == ca.INFO
+
+
+@pytest.mark.parametrize("tsdk,anchors,expected", [
+    (23, "", ca.WARN),
+    (23, '<base-config><trust-anchors><certificates src="system"/></trust-anchors></base-config>', None),
+    (24, "", None),
+])
+def test_nsc_user_ca_default_by_target_sdk(tsdk, anchors, expected):
+    s = statuses(nsc(f"<network-security-config>{anchors}</network-security-config>", target_sdk=tsdk))
+    assert s.get("nsc.user_ca_default") == expected
+
+
+@pytest.mark.parametrize("tsdk,expected", [(37, ca.WARN), (36, None)])
+def test_nsc_ct_disabled_matters_from_api_37(tsdk, expected):
+    s = statuses(nsc("""<network-security-config><base-config>
+      <certificateTransparency enabled="false"/></base-config></network-security-config>""", target_sdk=tsdk))
+    assert s.get("nsc.ct") == expected
+
+
+def test_nsc_ech_disabled_is_info():
+    s = statuses(nsc("""<network-security-config><domain-config><domain>a.example</domain>
+      <domainEncryption mode="disabled"/></domain-config></network-security-config>"""))
+    assert s["nsc.ech"] == ca.INFO
+
+
+def _pem(key, days_before, days_after):
+    return make_cert(key, days_before, days_after).public_bytes(serialization.Encoding.PEM)
+
+
+def test_nsc_raw_anchors_parsed_and_graded():
+    ok = _pem(ec.generate_private_key(ec.SECP256R1()), -10, 300)
+    expired = _pem(ec.generate_private_key(ec.SECP256R1()), -400, -30)
+    weak_der = make_cert(rsa.generate_private_key(65537, 1024), -10, 300).public_bytes(serialization.Encoding.DER)
+    xml = """<network-security-config><base-config><trust-anchors>
+      <certificates src="@7F110000"/><certificates src="@7F110001"/>
+      <certificates src="@7F110002"/><certificates src="@7F110003"/><certificates src="@7F110004"/>
+    </trust-anchors></base-config></network-security-config>"""
+    # TODAY is fixed; make_cert dates are relative to the real now
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_nsc(r, ET.fromstring(xml), target_sdk=34, min_sdk=26, debuggable=False,
+                   today=NOW.date(), read_anchor={"@7F110000": ok, "@7F110001": expired,
+                                                  "@7F110002": weak_der, "@7F110003": b"garbage"}.get)
+    anchors = [f for f in r.findings if f.check == "nsc.anchor"]
+    assert [f.status for f in anchors] == [ca.INFO, ca.WARN, ca.WARN, ca.INCONCLUSIVE, ca.INFO]
+    assert "EXPIRED" in anchors[1].detail and "RSA 1024-bit" in anchors[2].detail
+    assert "not resolved" in anchors[4].detail
+
+
+def test_nsc_ignores_xml_comments():
+    # lxml yields comments as children; they must not crash or count as configs
+    import xml.etree.ElementTree as ETmod
+    root = ETmod.fromstring("<network-security-config><base-config/></network-security-config>")
+    root.insert(0, ETmod.Comment("note"))
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_nsc(r, root, target_sdk=34, min_sdk=26, debuggable=False, today=TODAY)
+    assert statuses(r)["apk.cleartext"] == ca.PASS
+
+
+# ----- check_nsc: reference resolution and manifest interplay -----
+class FakeArsc:
+    def __init__(self, table):
+        self.table = table
+
+    def get_resolved_res_configs(self, rid):
+        return [(None, self.table[rid])] if rid in self.table else []
+
+
+class FakeApk:
+    def __init__(self, table):
+        self.arsc = FakeArsc(table)
+
+    def get_android_resources(self):
+        return self.arsc
+
+
+def _nsc_zip(tmp_path, files):
+    p = tmp_path / "n.zip"
+    with zipfile.ZipFile(p, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    return zipfile.ZipFile(p)
+
+
+def test_check_nsc_resolves_obfuscated_reference(tmp_path, monkeypatch):
+    monkeypatch.setattr(ca, "_parse_axml", ET.fromstring)
+    anchor = _pem(ec.generate_private_key(ec.SECP256R1()), -1, 300)
+    z = _nsc_zip(tmp_path, {
+        "res/0M.xml": b"""<network-security-config><base-config cleartextTrafficPermitted="true">
+          <trust-anchors><certificates src="@7F110000"/></trust-anchors></base-config></network-security-config>""",
+        "res/Zq.crt": anchor,
+    })
+    r = ca.TargetResult("apk", "x")
+    ca.check_nsc(r, FakeApk({0x7F150001: "res/0M.xml", 0x7F110000: "res/Zq.crt"}), z, "@7F150001",
+                 target_sdk=34, min_sdk=26, debuggable=False, today=NOW.date())
+    s = statuses(r)
+    assert s["apk.nsc"] == ca.PASS and "res/0M.xml" in nsc_by(r)["apk.nsc"][0].detail
+    assert s["apk.cleartext"] == ca.FAIL and s["nsc.anchor"] == ca.INFO
+
+
+@pytest.mark.parametrize("files,ref", [
+    ({}, "@7F150001"),                                                 # unresolvable id, no file
+    ({"res/0M.xml": b"<selector/>"}, "@7F150001"),                     # wrong root element
+])
+def test_check_nsc_unreadable_is_inconclusive(tmp_path, monkeypatch, files, ref):
+    monkeypatch.setattr(ca, "_parse_axml", ET.fromstring)
+    r = ca.TargetResult("apk", "x")
+    ca.check_nsc(r, FakeApk({0x7F150001: "res/0M.xml"} if files else {}), _nsc_zip(tmp_path, files), ref,
+                 target_sdk=34, min_sdk=26, debuggable=False, today=TODAY)
+    assert statuses(r) == {"apk.nsc": ca.INCONCLUSIVE}
+
+
+def test_check_nsc_absent_and_legacy_devices(tmp_path):
+    r = ca.TargetResult("apk", "x")
+    ca.check_nsc(r, FakeApk({}), _nsc_zip(tmp_path, {}), None, target_sdk=23, min_sdk=21,
+                 debuggable=False, today=TODAY)
+    s = statuses(r)
+    assert s == {"nsc.legacy_devices": ca.INFO, "apk.nsc": ca.INFO, "nsc.user_ca_default": ca.WARN}
+
+
+def _fake_androguard(monkeypatch, manifest_xml, tsdk, msdk, table):
+    class A(FakeApk):
+        def __init__(self, path):
+            super().__init__(table)
+
+        def get_android_manifest_xml(self):
+            return ET.fromstring(manifest_xml)
+
+        def get_target_sdk_version(self):
+            return str(tsdk)
+
+        def get_min_sdk_version(self):
+            return str(msdk)
+
+    mod = SimpleNamespace(APK=A)
+    monkeypatch.setitem(sys.modules, "androguard", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "androguard.core", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "androguard.core.apk", mod)
+    monkeypatch.setattr(ca, "_parse_axml", ET.fromstring)
+
+
+AND = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+
+
+@pytest.mark.parametrize("msdk,legacy", [(26, None), (21, ca.FAIL)])
+def test_audit_apk_nsc_overrides_manifest_cleartext(tmp_path, monkeypatch, msdk, legacy):
+    _fake_androguard(monkeypatch, f"""<manifest {AND}><application android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@7F150001"/></manifest>""", 34, msdk, {0x7F150001: "res/0M.xml"})
+    p = tmp_path / "a.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("res/0M.xml", '<network-security-config><base-config cleartextTrafficPermitted="false"/>'
+                                 "</network-security-config>")
+    r = ca.audit_apk(str(p))
+    s = statuses(r)
+    # the manifest's cleartext=true is overridden by the NSC on API 24+
+    assert [f.status for f in r.findings if f.check == "apk.cleartext"] == [ca.PASS]
+    assert s.get("apk.cleartext.legacy") == legacy
+    assert s["apk.nsc"] == ca.PASS
+
+
+def test_audit_apk_debuggable_activates_debug_overrides(tmp_path, monkeypatch):
+    _fake_androguard(monkeypatch, f"""<manifest {AND}><application android:debuggable="true"
+        android:networkSecurityConfig="@7F150001"/></manifest>""", 34, 26, {0x7F150001: "res/0M.xml"})
+    p = tmp_path / "a.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("res/0M.xml", '<network-security-config><debug-overrides><trust-anchors>'
+                                 '<certificates src="user"/></trust-anchors></debug-overrides></network-security-config>')
+    s = statuses(ca.audit_apk(str(p)))
+    assert s["apk.debuggable"] == ca.FAIL and s["nsc.debug_overrides"] == ca.FAIL
+
+
+def test_audit_apk_pin_expiry_follows_as_of(tmp_path, monkeypatch):
+    _fake_androguard(monkeypatch, f"""<manifest {AND}><application
+        android:networkSecurityConfig="@7F150001"/></manifest>""", 34, 26, {0x7F150001: "res/0M.xml"})
+    p = tmp_path / "a.apk"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("res/0M.xml", '<network-security-config><domain-config><domain>a.example</domain>'
+                                 '<pin-set expiration="2030-01-01"><pin digest="SHA-256">A</pin>'
+                                 '<pin digest="SHA-256">B</pin></pin-set></domain-config></network-security-config>')
+    assert "nsc.pin_expired" not in statuses(ca.audit_apk(str(p), ca.load_profile("baseline", dt.date(2029, 1, 1))))
+    assert statuses(ca.audit_apk(str(p), ca.load_profile("baseline", dt.date(2031, 1, 1))))["nsc.pin_expired"] == ca.WARN
