@@ -18,10 +18,10 @@ implemented **and** has tests, then update the progress table.
 | 1 | Free passive wins | none | 16 / 16 |
 | 2 | Raw TLS engine | none | 12 / 12 |
 | 3 | DNS and email | `dnspython` | 12 / 12 |
-| 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
+| 4 | Application layer deep | (`tomli` on 3.10) | 8 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **45 / 79** |
+| **Total** | | | **53 / 79** |
 
 ---
 
@@ -122,16 +122,24 @@ Makes every later check cheaper and safer to add.
 
 ## Phase 4: Application layer deep
 
-- [ ] **H3b** JWT discovery across bodies, JS and storage (completes H3) · passive · Pri High
+- [x] **H3b** JWT discovery across bodies, JS and storage (completes H3) · passive · Pri High
+  - JWTs in first-party scripts and their source maps go through the H3 analyzer (cookies, body and URLs were already covered). Browser storage is out of reach without a browser.
 - [ ] **H5** Session-token heuristics on a small sample: charset/bit length, fixed positions, sequential/timestamp/user-derived, repeated 16-byte blocks (ECB), rotation on login · passive · FP varies · Pri High
-- [ ] **H6** JS bundle secret scan (provider-prefix rules, then keyword + entropy; gitleaks/secretlint rules are MIT) · passive · FP Low–Med · Pri High
-- [ ] **H7** Client-side crypto misuse: hardcoded CryptoJS/WebCrypto keys and IVs, ECB, `Math.random` for tokens · passive · FP Med–High · Pri Med
-- [ ] **H8** Source map exposure (one `.map` per bundle, scan `sourcesContent`) · passive · Pri Med
+- [x] **H6** JS bundle secret scan (provider-prefix rules, then keyword + entropy; gitleaks/secretlint rules are MIT) · passive · FP Low–Med · Pri High
+  - Up to 15 first-party scripts per page (5 MiB each), plus inline scripts and source maps. Provider-prefix rules: FAIL, or INFO for keys that are public by design. Generic rule: key-like name, value of 16+ characters, entropy of 3.5 or more, stopwords removed: WARN. Values are always redacted to prefix, suffix and fingerprint.
+- [x] **H7** Client-side crypto misuse: hardcoded CryptoJS/WebCrypto keys and IVs, ECB, `Math.random` for tokens · passive · FP Med–High · Pri Med
+  - CryptoJS literal key, DES/3DES/RC4 or ECB, literal IV, WebCrypto raw literal key: WARN. MD5/SHA-1 over a password, and Math.random() next to token-like names: INFO. Literals are masked in the snippet.
+- [x] **H8** Source map exposure (one `.map` per bundle, scan `sourcesContent`) · passive · Pri Med
+  - sourceMappingURL comment, SourceMap/X-SourceMap header, or `<bundle>.map`, first-party only. A map with sourcesContent is WARN; sources only is INFO; secrets found in it are reported by H6.
 - [ ] **H9** Short fixed list of secret-bearing paths (`/.env`, `/.git/config`, `/.git/HEAD`); validate content, not status code · light active · Pri High
-- [ ] **H10** Mixed content and SRI on third-party scripts · passive · Pri Med
-- [ ] **H11** Cache-Control `no-store` on sensitive responses · passive · FP Med · Pri Med
-- [ ] **H12** Hash and ViewState disclosure · passive · FP Med · Pri Med
-- [ ] **H14** Password-field NIST 800-63B-4 conformance (maxlength <64, paste/autofill blocked) · passive · Pri Low–Med
+- [x] **H10** Mixed content and SRI on third-party scripts · passive · Pri Med
+  - Active mixed content (script, iframe, stylesheet, object): WARN. Passive (images, media): INFO. Third-party scripts without `integrity`: INFO.
+- [x] **H11** Cache-Control `no-store` on sensitive responses · passive · FP Med · Pri Med
+  - Only for responses that set a session cookie. Cacheable (`public`, `s-maxage`, or `max-age` > 0 without `private`): WARN. Otherwise missing no-store: INFO.
+- [x] **H12** Hash and ViewState disclosure · passive · FP Med · Pri Med
+  - bcrypt/Argon2 strings: WARN, redacted. 32/40/64-hex values next to a password name: INFO. ASP.NET __VIEWSTATE that decodes as unencrypted: INFO (MAC presence can't be seen from outside).
+- [x] **H14** Password-field NIST 800-63B-4 conformance (maxlength <64, paste/autofill blocked) · passive · Pri Low–Med
+  - maxlength below 64: WARN (16 or less mentions a possible fixed-width column). autocomplete=off or a paste block: INFO. A missing autocomplete attribute is not flagged.
 - [ ] **H16** Reset-email analysis (manual input; current password in email = reversible storage) · passive · Pri Med
 - [ ] **D11** Certificate Transparency discovery via crt.sh (issuers vs CAA, wildcard sprawl, weak keys; rate-limited, cached) · passive (third-party) · Pri High
 - [ ] **T4** CT/SCT compliance (Chrome: 2 or 3 SCTs, ≥2 operators; live log list) · passive · Pri Med
