@@ -15,13 +15,13 @@ implemented **and** has tests, then update the progress table.
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
-| 1 | Free passive wins | none | 4 / 16 |
+| 1 | Free passive wins | none | 6 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **9 / 79** |
+| **Total** | | | **11 / 79** |
 
 ---
 
@@ -46,8 +46,10 @@ Makes every later check cheaper and safer to add.
   - The user-CA default depends on **targetSdk** ≤23 (Android docs), not minSdk as the report says; minSdk ≤23 is reported separately (old devices ignore the NSC). The compiled-AXML decode path is not yet exercised on a real APK with an NSC: run one through before relying on it.
 - [x] **M6** APK signing: v1-only with minSdk ≤25 (Janus), signer RSA <2048, SHA1/MD5 signature, Android debug cert · passive · FP Low · Pri High
   - Stdlib parse of the signing block + `cryptography` PKCS#7; matches androguard on the dev APK. The signer certificate's own SHA-1/MD5 self-signature is INFO, not FAIL (Android ignores it); the graded hash is the v1 `.SF` digest.
-- [ ] **M11** Run ATS check on every `Frameworks/*` and `PlugIns/*.appex` Info.plist; `NSPinnedDomains` · passive · FP Low · Pri Med
-- [ ] **M15** Container handling: AAB, split APKs, `.apks`/`.xapk`, nested iOS bundles · passive · Pri Med
+- [x] **M11** Run ATS check on every `Frameworks/*` and `PlugIns/*.appex` Info.plist; `NSPinnedDomains` · passive · FP Low · Pri Med
+  - Frameworks run in the host process, so their ATS keys are ignored by iOS: reported as INFO, not graded like `.appex` / watch apps (deviation from the report's "run on every Frameworks/*").
+- [x] **M15** Container handling: AAB, split APKs, `.apks`/`.xapk`, nested iOS bundles · passive · Pri Med
+  - Follow-up: the printable-run fallback for non-dex binaries matches 3-byte runs such as `RC4` inside machine code (seen in Flutter.framework). Consider requiring NUL-bounded C strings for exact-match rules in Mach-O/ELF before X6.
 
 ### Certificates and TLS
 - [ ] **T1** Certificate lifetime vs CA/B Forum limit (398 d → 200 d from 2026-03-15 → 100 d 2027-03-15 → 47 d 2029-03-15) · passive · FP Low · Pri High

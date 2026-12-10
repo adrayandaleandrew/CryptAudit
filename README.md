@@ -45,7 +45,7 @@ ipa  builds/MyApp.ipa
 | Option | Description |
 |---|---|
 | `--site HOST[:PORT]` | Audit a TLS endpoint (repeatable). IPv6 as `[addr]:port`. |
-| `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). |
+| `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). `--apk` also takes `.aab` bundles and split-APK sets (`.apks`, `.xapk`, zipped splits). |
 | `--targets FILE` | Read targets from a file (format above). |
 | `--cafile FILE` | CA bundle for an internal CA. |
 | `--insecure` | Report certificate verification failure as INFO instead of FAIL (dev / self-signed). |
@@ -91,6 +91,8 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 
 ### Android (`--apk`)
 
+- **Containers:** an `.aab` gets its dex code scanned; its protobuf manifest is not parsed and its upload signature is not graded (Play re-signs). Split-APK sets (`.apks`, `.xapk`) get a full audit of the base APK and code and signing checks for each split, with findings prefixed by the member name.
+
 - **Manifest** (needs androguard): `usesCleartextTraffic` (taking targetSdk < 28 defaults into account), `debuggable` and `allowBackup`
 - **Network Security Config** (needs androguard): the file referenced by `android:networkSecurityConfig` is resolved through `resources.arsc` (works with obfuscated resource names) and graded:
   - cleartext in `base-config` (explicit or the targetSdk < 28 default) is FAIL; per-domain cleartext is WARN with the domains listed. On API 24+ the NSC overrides the manifest's `usesCleartextTraffic`; with minSdk < 24 the manifest result is kept as `apk.cleartext.legacy`
@@ -105,7 +107,9 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 
 ### iOS (`--ipa`)
 
-- **App Transport Security** in `Info.plist`: `NSAllowsArbitraryLoads`, web content and media exceptions, and, for each exception domain, insecure HTTP loads, minimum TLS 1.0/1.1 and disabled forward secrecy
+- **App Transport Security** in `Info.plist`: `NSAllowsArbitraryLoads`, web content and media exceptions, and, for each exception domain, insecure HTTP loads, minimum TLS 1.0/1.1 and disabled forward secrecy. App extensions (`PlugIns/*.appex`) and watch apps are graded the same way, since each runs with its own ATS. ATS keys in a framework's `Info.plist` are ignored by iOS and reported as INFO.
+- **Pinning:** `NSPinnedDomains` is PASS (a single identity without backup is INFO); no `NSPinnedDomains` in the app is INFO.
+- **Nested binaries:** app extension, watch app and framework executables are string-scanned too, main executable first. Algorithm-name and HTTP-URL hits found only in third-party frameworks are INFO ("Only in bundled SDK frameworks"); secrets and trust-all hits keep their severity. Flutter's `App.framework` counts as app code.
 - **FairPlay encryption:** App Store downloads have an encrypted main binary (`cryptid` 1 in `LC_ENCRYPTION_INFO`). The binary is then left out of the string scan and the result is INCONCLUSIVE instead of a false clean. Audit a pre-store build (Xcode archive, ad-hoc or enterprise export) for a meaningful result.
 - **Code and resources:** a string scan of the main executable and bundled config files
 
