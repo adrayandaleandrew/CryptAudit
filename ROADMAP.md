@@ -14,14 +14,14 @@ implemented **and** has tests, then update the progress table.
 
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
-| 0 | Foundation | none | 0 / 5 |
+| 0 | Foundation | none | 1 / 5 |
 | 1 | Free passive wins | none | 0 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **0 / 79** |
+| **Total** | | | **1 / 79** |
 
 ---
 
@@ -33,7 +33,7 @@ Makes every later check cheaper and safer to add.
 - [ ] **X2** Standards refs on every finding (ASVS, MASTG/MASWE, CWE, WSTG, PCI DSS, NIST IR 8547) · Pri High
 - [ ] **X4** Secret redaction helper: masked prefix/suffix + SHA-256 fingerprint in all outputs (required before H6/H9/M7) · Pri High
 - [ ] **X5** Explicit "inconclusive" results (blocked port 25, crt.sh down, FairPlay binary, obfuscated args) · Pri High
-- [ ] **F1** Add `refs` and `mode` fields to `Finding`; shared raw `Set-Cookie` parser (stdlib `SimpleCookie` drops attributes) · Pri High
+- [x] **F1** Add `refs` and `mode` fields to `Finding`; shared raw `Set-Cookie` parser (stdlib `SimpleCookie` drops attributes) · Pri High
 
 ## Phase 1: Free passive wins (stdlib + `cryptography`, existing optional androguard)
 
