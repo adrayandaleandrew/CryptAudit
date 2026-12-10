@@ -1088,7 +1088,7 @@ def test_operational_results_have_no_refs(check):
 
 def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
-                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,})$")
+                    r"|NIST IR 8547|NIST SP 800-\d+[A-Za-z]*\d*|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,})$")
     for key, refs in ca.REFS.items():
         # an empty list is an explicit "no refs" override of a broader prefix
         assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
@@ -2701,3 +2701,310 @@ def test_oidc_wired_into_check_http(monkeypatch):
     r = ca.TargetResult("site", "x")
     ca.check_http(r, "h", 443, 0, None, False)
     assert statuses(r)["oidc.alg_none"] == ca.FAIL
+
+
+# ---------------- E1: raw TLS engine ----------------
+from cryptography.hazmat.primitives.asymmetric import x25519 as _x25519  # noqa: E402
+
+
+def x25519_share():
+    return _x25519.X25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def server_hello(version=0x0303, cipher=0xC02F, compression=0, exts=b"", random=None, sid=b"\x11" * 32):
+    body = (struct.pack("!H", version) + (random or os.urandom(32)) + bytes([len(sid)]) + sid
+            + struct.pack("!HB", cipher, compression) + (struct.pack("!H", len(exts)) + exts if exts is not None else b""))
+    hs = b"\x02" + len(body).to_bytes(3, "big") + body
+    return struct.pack("!BHH", 22, 0x0303, len(hs)) + hs
+
+
+HELLO_DONE = struct.pack("!BHH", 22, 0x0303, 4) + b"\x0e\x00\x00\x00"
+
+
+def alert(desc):
+    return struct.pack("!BHHBB", 21, 0x0303, 2, 2, desc)
+
+
+@pytest.fixture
+def canned():
+    """Start a one-reply TCP server: canned(reply_bytes or callable(request) -> bytes) -> port."""
+    servers = []
+
+    def start(reply):
+        srv = socket.create_server((HOST, 0))
+        srv.settimeout(5)
+
+        def run():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        req = conn.recv(65536)
+                        conn.sendall(reply(req) if callable(reply) else reply)
+                    except OSError:
+                        pass
+
+        threading.Thread(target=run, daemon=True).start()
+        servers.append(srv)
+        return srv.getsockname()[1]
+
+    yield start
+    for s in servers:
+        s.close()
+
+
+def test_client_hello_is_well_formed():
+    rec = ca.tls12_hello("example.com", compression=(1, 0))
+    ctype, rver, ln = struct.unpack_from("!BHH", rec)
+    assert (ctype, rver, ln) == (22, 0x0301, len(rec) - 5) and rec[5] == 1
+    body = rec[9:]
+    assert int.from_bytes(rec[6:9], "big") == len(body) and body[:2] == b"\x03\x03"
+    i = 34 + 1 + body[34]
+    n = struct.unpack_from("!H", body, i)[0]
+    assert n == 2 * len(ca.TLS12_SUITES)
+    i += 2 + n
+    assert body[i:i + 3] == b"\x02\x01\x00"                      # compression DEFLATE, null
+    exts = ca.parse_extensions(body[i + 5:])
+    assert {ca.EXT_SNI, ca.EXT_RENEG, ca.EXT_EMS, ca.EXT_GROUPS} <= set(exts)
+    assert b"example.com" in exts[ca.EXT_SNI]
+    assert ca.EXT_SNI not in ca.parse_extensions(ca.tls12_hello("127.0.0.1")[9 + 38 + 2 + 2 * len(ca.TLS12_SUITES) + 4:])
+
+
+def test_sslv2_hello_format():
+    h = ca.sslv2_hello()
+    assert h[0] & 0x80 and ((h[0] & 0x7F) << 8 | h[1]) == len(h) - 2
+    assert h[2] == 1 and h[3:5] == b"\x00\x02" and struct.unpack_from("!HHH", h, 5) == (21, 0, 16)
+
+
+def test_raw_tls12_against_local_server(strong_server):
+    r = ca.raw_tls(HOST, strong_server.port, ca.tls12_hello(HOST, compression=(1, 0)))
+    assert r.outcome == "hello" and r.version == 0x0303 and not r.hrr
+    assert r.compression == 0 and r.cipher in (0xC02B, 0xC02C, 0xCCA9)  # ECDSA cert, ECDHE AEAD only
+    assert ca.EXT_RENEG in r.extensions and ca.EXT_EMS in r.extensions
+    assert [t for t, _ in r.messages][-1] == 14 and 11 in [t for t, _ in r.messages]  # ... Certificate, ServerHelloDone
+
+
+def test_raw_tls13_and_hrr_against_local_server(strong_server):
+    r = ca.raw_tls(HOST, strong_server.port, ca.tls13_hello(HOST, [0x001D], [(0x001D, x25519_share())]))
+    assert r.outcome == "hello" and r.version == 0x0304 and r.cipher in ca.TLS13_SUITES and not r.hrr
+    assert r.extensions[ca.EXT_KEY_SHARE][:2] == b"\x00\x1d"
+    # Offer P-256 with an empty key_share list (RFC 8446 4.2.8): the server must answer HRR selecting P-256.
+    r = ca.raw_tls(HOST, strong_server.port, ca.tls13_hello(HOST, [0x0017], []))
+    assert r.hrr and r.extensions[ca.EXT_KEY_SHARE] == b"\x00\x17"
+    # A key share for a group that was not offered is illegal: the engine reports the alert.
+    r = ca.raw_tls(HOST, strong_server.port, ca.tls13_hello(HOST, [0x0017], [(0x001D, x25519_share())]))
+    assert r.describe() == "alert illegal_parameter"
+
+
+def test_raw_tls_outcomes(canned):
+    assert ca.raw_tls(HOST, canned(alert(70)), b"x").describe() == "alert protocol_version"
+    assert ca.raw_tls(HOST, canned(b""), b"x").outcome == "closed"
+    assert ca.raw_tls(HOST, canned(b"HTTP/1.1 400 Bad Request\r\n\r\n"), b"x").outcome == "not_tls"
+    # handshake messages split across records are reassembled
+    rec = server_hello() + HELLO_DONE
+    hs = rec[5:-9] + HELLO_DONE[5:]
+    split = b"".join(struct.pack("!BHH", 22, 0x0303, len(c)) + c for c in (hs[:10], hs[10:]))
+    r = ca.raw_tls(HOST, canned(split), b"x")
+    assert r.outcome == "hello" and [t for t, _ in r.messages] == [2, 14]
+
+
+def test_parse_server_hello_hrr_and_versions():
+    r = ca.RawHello()
+    ca.parse_server_hello(r, server_hello(random=ca.HRR_RANDOM, exts=ca.ext(ca.EXT_VERSIONS, b"\x03\x04"))[9:])
+    assert r.hrr and r.version == 0x0304 and r.legacy_version == 0x0303
+    r = ca.RawHello()
+    ca.parse_server_hello(r, server_hello(version=0x0300, exts=None)[9:])  # SSLv3: no extensions block
+    assert r.version == 0x0300 and r.extensions == {}
+
+
+# ---------------- T7, T11, T12, T13, T16 ----------------
+def run_check(fn, port):
+    r = ca.TargetResult("site", "x")
+    fn(r, HOST, port)
+    return statuses(r)
+
+
+def test_legacy_ssl_rejected_by_local_server(strong_server):
+    assert run_check(ca.check_legacy_ssl, strong_server.port) == {"tls.SSLv2": ca.PASS, "tls.SSLv3": ca.PASS}
+
+
+def test_legacy_ssl_accepted(canned):
+    body = b"\x04\x00\x01\x00\x02" + struct.pack("!HHH", 0, 6, 16) + bytes.fromhex("010080" "0700c0") + os.urandom(16)
+    sslv2_reply = struct.pack("!H", 0x8000 | len(body)) + body
+
+    def reply(req):
+        return sslv2_reply if req[0] & 0x80 else server_hello(version=0x0300, cipher=0x000A, exts=None)
+    s = run_check(ca.check_legacy_ssl, canned(reply))
+    assert s == {"tls.SSLv2": ca.FAIL, "tls.SSLv3": ca.FAIL}
+
+
+def test_sslv3_downgraded_answer_is_rejection(canned):
+    s = run_check(ca.check_legacy_ssl, canned(lambda req: alert(40) if req[0] & 0x80 else server_hello(0x0303)))
+    assert s == {"tls.SSLv2": ca.PASS, "tls.SSLv3": ca.PASS}
+
+
+def test_tls12_extensions_local_server(strong_server):
+    s = run_check(ca.check_tls12_extensions, strong_server.port)
+    assert s == {"tls.compression": ca.PASS, "tls.renegotiation": ca.PASS, "tls.ems": ca.PASS}
+
+
+def test_tls12_extensions_old_stack(canned):
+    exts = ca.ext(ca.EXT_HEARTBEAT, b"\x01")      # heartbeat echoed; no renegotiation_info, no EMS
+    s = run_check(ca.check_tls12_extensions, canned(server_hello(compression=1, exts=exts) + HELLO_DONE))
+    assert s == {"tls.compression": ca.FAIL, "tls.renegotiation": ca.WARN, "tls.ems": ca.WARN,
+                 "tls.heartbeat": ca.INFO}
+
+
+@pytest.mark.parametrize("reply", [alert(70), server_hello(exts=ca.ext(ca.EXT_VERSIONS, b"\x03\x04"))])
+def test_tls12_extensions_skipped_without_tls12(canned, reply):
+    assert run_check(ca.check_tls12_extensions, canned(reply)) == {"tls.ext": ca.SKIP}
+
+
+# ---------------- T8 / T9: DHE parameters, named groups, PQ ----------------
+def tls_server(ctx):
+    """Serve handshakes with ctx on a free port until the test ends (returns (port, stop))."""
+    srv = socket.create_server((HOST, 0))
+    srv.settimeout(0.2)
+    stop = threading.Event()
+
+    def loop():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                conn.settimeout(3)
+                with ctx.wrap_socket(conn, server_side=True) as s:
+                    s.recv(1)
+            except (OSError, ssl.SSLError):
+                pass
+        srv.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1], stop
+
+
+@pytest.fixture
+def server_ctx(tmp_path):
+    stops = []
+
+    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None):
+        key = key or ec.generate_private_key(ec.SECP256R1())
+        crt, k = _write_pair(tmp_path, f"k{len(stops)}", key, make_cert(key, -1, 30))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, k)
+        if ciphers:
+            ctx.set_ciphers(ciphers)  # before DH params: @SECLEVEL=0 must be in force to load small groups
+        if groups:
+            ctx.set_groups(groups)
+        if dh:
+            pem = tmp_path / f"dh{len(stops)}.pem"
+            if not OPENSSL:
+                pytest.skip("openssl CLI needed to generate DH parameters")
+            subprocess.run([OPENSSL, "genpkey", "-genparam", "-algorithm", "DH", "-pkeyopt", f"group:{dh}",
+                            "-out", str(pem)], check=True, capture_output=True)
+            ctx.load_dh_params(str(pem))
+        if max_version:
+            ctx.maximum_version = max_version
+        port, stop = tls_server(ctx)
+        stops.append(stop)
+        return port
+
+    yield make
+    for s in stops:
+        s.set()
+
+
+needs_groups = pytest.mark.skipif(not hasattr(ssl.SSLContext, "set_groups") or "X25519MLKEM768" not in
+                                  ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).get_groups(),
+                                  reason="needs Python 3.15 with OpenSSL 3.5+")
+
+
+@needs_groups
+def test_groups_enumeration_hybrid(server_ctx):
+    port = server_ctx(groups="X25519MLKEM768:x25519:secp256r1")
+    r = ca.TargetResult("site", "x")
+    groups = ca.check_groups(r, HOST, port)
+    assert groups == [0x001D, 0x0017, 0x11EC]
+    s = statuses(r)
+    assert s["tls.groups"] == ca.INFO and s["pq.preference"] == ca.INFO and "tls.curves.legacy" not in s
+    assert "prefers X25519MLKEM768" in next(f.detail for f in r.findings if f.check == "pq.preference")
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, HOST, port, "no-openssl-needed", groups=groups)
+    assert statuses(r) == {"pq.hybrid_kex": ca.PASS}
+
+
+@needs_groups
+@pytest.mark.parametrize("key", [ec.generate_private_key(ec.SECP256R1()), rsa.generate_private_key(65537, 2048)],
+                         ids=["ecdsa-cert", "rsa-cert"])
+def test_groups_classical_only_and_legacy_curve(server_ctx, key):
+    # Server preference puts secp224r1 first: with an ECDSA cert only the fallback offer (g + P-256...) can see it.
+    port = server_ctx(key=key, groups="secp224r1:secp256r1", ciphers="ECDHE:@SECLEVEL=0")
+    r = ca.TargetResult("site", "x")
+    groups = ca.check_groups(r, HOST, port)
+    assert groups == [0x0017]
+    assert statuses(r)["tls.curves.legacy"] == ca.WARN and "secp224r1" in r.findings[-1].detail
+    r = ca.TargetResult("site", "x")
+    ca.check_pq(r, HOST, port, profile=ca.load_profile("mozilla-intermediate"), groups=groups)
+    assert statuses(r) == {"pq.hybrid_kex": ca.WARN}
+
+
+def test_groups_skip_without_tls13(server_ctx):
+    port = server_ctx(max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    assert ca.check_groups(r, HOST, port) is None
+    assert statuses(r) == {"tls.groups": ca.SKIP} and "not supported" in r.findings[0].detail
+
+
+def test_kyber_draft_only(monkeypatch):
+    monkeypatch.setattr(ca, "enumerate_tls13_groups", lambda h, p: ([0x001D, 0x6399], ""))
+    monkeypatch.setattr(ca, "raw_tls", lambda h, p, hello: ca.RawHello(outcome="alert", alert=40))
+    r = ca.TargetResult("site", "x")
+    ca.check_groups(r, "h", 443)
+    assert statuses(r) == {"tls.groups": ca.INFO, "pq.kyber_draft": ca.WARN}
+
+
+@pytest.mark.parametrize("group,bits,status,prime", [
+    ("modp_1536", 1536, ca.WARN, None),       # RFC 3526: well-known, safe prime, < 2048
+    ("ffdhe2048", 2048, ca.PASS, None),       # RFC 7919
+    ("dh_1024_160", 1024, ca.WARN, ca.WARN),  # RFC 5114: not a safe prime
+])
+def test_dhe_params_live(server_ctx, group, bits, status, prime):
+    port = server_ctx(key=rsa.generate_private_key(65537, 2048), dh=group, ciphers="DHE+AESGCM:@SECLEVEL=0",
+                      max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, port)
+    s = statuses(r)
+    assert s["tls.dhe"] == status and s.get("tls.dhe.prime") == prime
+    d = next(f.detail for f in r.findings if f.check == "tls.dhe")
+    assert f"{bits} bits" in d and ("well-known" in d) == (group != "dh_1024_160")
+
+
+def test_dhe_not_enabled(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.dhe": ca.PASS}
+
+
+def test_dhe_tiny_custom_prime_from_canned_ske(canned):
+    p = 0xFFFFFFFFFFFFFFC5  # 64-bit prime, not a safe prime
+    pb = p.to_bytes(8, "big")
+    ske_body = struct.pack("!H", 8) + pb + b"\x00\x01\x02" + b"\x00\x01\x05"
+    ske = struct.pack("!BHH", 22, 0x0303, 4 + len(ske_body)) + b"\x0c" + len(ske_body).to_bytes(3, "big") + ske_body
+    r = ca.TargetResult("site", "x")
+    ca.check_dhe(r, HOST, canned(server_hello(cipher=0x009E) + ske + HELLO_DONE))
+    s = statuses(r)
+    assert s == {"tls.dhe": ca.FAIL, "tls.dhe.prime": ca.WARN}
+    assert "custom prime" in r.findings[0].detail
+
+
+def test_probable_prime_and_shape():
+    assert ca._is_probable_prime(2**127 - 1) and not ca._is_probable_prime(2**127 + 1)
+    assert not ca._is_probable_prime(561)  # Carmichael number
+    assert ca._well_known_shape((1 << 1024) - 1) and not ca._well_known_shape((1 << 1023) + 1)
