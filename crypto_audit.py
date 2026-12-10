@@ -33,6 +33,7 @@ import warnings
 import zipfile
 import zlib
 import urllib.parse
+import uuid
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
@@ -49,6 +50,7 @@ PASS, INFO, WARN, FAIL, SKIP = "PASS", "INFO", "WARN", "FAIL", "SKIP"
 # SKIP, by contrast, means the check was not attempted (local tool missing).
 INCONCLUSIVE = "INCONCLUSIVE"
 SEVERITY_ORDER = {PASS: 0, SKIP: 0, INFO: 1, INCONCLUSIVE: 2, WARN: 3, FAIL: 4}  # INCONCLUSIVE > INFO: "unknown" outranks a note
+TOOL_VERSION = "1.0"
 TIMEOUT = 8.0
 MAX_BODY = 1024 * 1024  # bytes of an HTTP response body to read / decompress
 
@@ -117,6 +119,13 @@ REFS: dict[str, list[str]] = {
     "tls.curves.legacy": ["CWE-326", *_TLS],
     "pq.kyber_draft": ["NIST IR 8547"],
     "pq.preference":  ["NIST IR 8547"],
+    "tls13":          _TLS,
+    "tls.fallback_scsv": ["CWE-757", *_TLS],
+    "tls.server_preference": _TLS,
+    "tls.grease":     _TLS,
+    "tls.resumption": _TLS,
+    "tls.ticket_lifetime": ["CWE-613", *_TLS],
+    "profile.compliance": _TLS,
     "cipher.raccoon": ["CWE-327", "CVE-2020-1968", *_TLS],
     "cipher.sweet32": ["CWE-327", "CVE-2016-2183", *_TLS],
     "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
@@ -175,6 +184,7 @@ class TargetResult:
     kind: str  # site | apk | ipa
     target: str
     findings: list[Finding] = field(default_factory=list)
+    facts: dict = field(default_factory=dict)  # measured values (cipher lists, key sizes...) for summaries/CBOM
 
     def add(self, check, status, detail, fix="", refs=(), mode=PASSIVE):
         self.findings.append(Finding(check, status, detail, fix, list(refs), mode))
@@ -238,6 +248,7 @@ class Profile:
     pq_missing: str = INFO
     rules: tuple[Rule, ...] = ()
     as_of: dt.datetime | None = None
+    guideline: dict | None = None  # the Mozilla configuration a profile is built from (T21 summary)
 
     @property
     def now(self) -> dt.datetime:
@@ -306,7 +317,7 @@ def load_profile(name="baseline", as_of: dt.date | None = None, profile_dir=PROF
                   tls12_ciphers=frozenset(cfg["ciphers"]["openssl"]),
                   cert_types=tuple(cfg["certificate_types"]),
                   hsts_min_age=cfg["hsts_min_age"],
-                  max_cert_lifetime_days=cfg["maximum_certificate_lifespan"])
+                  max_cert_lifetime_days=cfg["maximum_certificate_lifespan"], guideline=cfg)
         if cfg.get("rsa_key_size"):  # null in "modern" (ECDSA only): keep the parent's floor
             kw["rsa_min_bits"] = cfg["rsa_key_size"]
     for k in ("tls_versions", "cert_types"):
@@ -663,6 +674,14 @@ def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None, pr
         res.add("cert.type", WARN, f"{alg.upper()} certificate; profile {p.name} expects {'/'.join(p.cert_types)}",
                 f"Issue a {' or '.join(t.upper() for t in p.cert_types)} certificate.")
     p.apply_rules(res, "cert.key", alg=alg, bits=bits)
+    res.facts.update(cert_alg=alg, cert_bits=bits,
+                     cert_lifetime_days=(not_after - cert.not_valid_before_utc).days,
+                     cert_subject=cert.subject.rfc4514_string(), cert_issuer=cert.issuer.rfc4514_string(),
+                     cert_not_before=cert.not_valid_before_utc.isoformat(), cert_not_after=not_after.isoformat(),
+                     cert_sigalg=getattr(cert.signature_algorithm_oid, "_name", cert.signature_algorithm_oid.dotted_string),
+                     cert_sha256=cert.fingerprint(hashes.SHA256()).hex())
+    if alg == "ecdsa":
+        res.facts["cert_curve"] = key.curve.name
 
     try:
         h = cert.signature_hash_algorithm
@@ -949,6 +968,219 @@ def check_tls12_extensions(res, host, port):
     return r
 
 
+# --------------------------------------------------------------------------
+# T17 TLS 1.3 suites, fallback SCSV, TLS 1.2 server preference, GREASE
+# --------------------------------------------------------------------------
+TLS13_SUITE_NAMES = {0x1301: "TLS_AES_128_GCM_SHA256", 0x1302: "TLS_AES_256_GCM_SHA384",
+                     0x1303: "TLS_CHACHA20_POLY1305_SHA256", 0x1304: "TLS_AES_128_CCM_SHA256",
+                     0x1305: "TLS_AES_128_CCM_8_SHA256"}
+CIPHER_NAMES = {  # OpenSSL names of TLS12_SUITES
+    0xC02B: "ECDHE-ECDSA-AES128-GCM-SHA256", 0xC02F: "ECDHE-RSA-AES128-GCM-SHA256",
+    0xC02C: "ECDHE-ECDSA-AES256-GCM-SHA384", 0xC030: "ECDHE-RSA-AES256-GCM-SHA384",
+    0xCCA9: "ECDHE-ECDSA-CHACHA20-POLY1305", 0xCCA8: "ECDHE-RSA-CHACHA20-POLY1305",
+    0xC009: "ECDHE-ECDSA-AES128-SHA", 0xC013: "ECDHE-RSA-AES128-SHA", 0xC00A: "ECDHE-ECDSA-AES256-SHA",
+    0xC014: "ECDHE-RSA-AES256-SHA", 0xC023: "ECDHE-ECDSA-AES128-SHA256", 0xC027: "ECDHE-RSA-AES128-SHA256",
+    0xC024: "ECDHE-ECDSA-AES256-SHA384", 0xC028: "ECDHE-RSA-AES256-SHA384",
+    0x009E: "DHE-RSA-AES128-GCM-SHA256", 0x009F: "DHE-RSA-AES256-GCM-SHA384", 0xCCAA: "DHE-RSA-CHACHA20-POLY1305",
+    0x0033: "DHE-RSA-AES128-SHA", 0x0039: "DHE-RSA-AES256-SHA", 0x0067: "DHE-RSA-AES128-SHA256",
+    0x006B: "DHE-RSA-AES256-SHA256", 0x009C: "AES128-GCM-SHA256", 0x009D: "AES256-GCM-SHA384",
+    0x002F: "AES128-SHA", 0x0035: "AES256-SHA", 0x003C: "AES128-SHA256", 0x003D: "AES256-SHA256",
+    0x000A: "DES-CBC3-SHA", 0x0005: "RC4-SHA", 0x0004: "RC4-MD5",
+}
+FALLBACK_SCSV = 0x5600
+GREASE = 0x0A0A  # RFC 8701 reserved value pattern 0x?A?A
+
+
+def cipher_name(code: int | None) -> str:
+    return CIPHER_NAMES.get(code, TLS13_SUITE_NAMES.get(code, f"0x{code or 0:04x}"))
+
+
+def check_tls13_suites(res, host, port):
+    accepted = []
+    for code in TLS13_SUITES:
+        r = raw_tls(host, port, tls13_hello(host, [0x001D, 0x0017, 0x0018], [], suites=[code]))
+        if r.outcome == "alert" and r.alert == 70:
+            res.add("tls13.suites", SKIP, "TLS 1.3 not supported; TLS 1.3 cipher suites not enumerated")
+            return
+        if r.outcome == "hello" and r.cipher == code:  # HRR or ServerHello names the suite
+            accepted.append(code)
+    res.facts["tls13_suites"] = [TLS13_SUITE_NAMES[c] for c in accepted]
+    res.add("tls13.suites", INFO, "TLS 1.3 suites accepted: "
+            + (", ".join(TLS13_SUITE_NAMES[c] for c in accepted) or "none"))
+    if 0x1305 in accepted:
+        res.add("tls13.ccm8", WARN, "TLS_AES_128_CCM_8_SHA256 accepted (64-bit tag; IANA Recommended=N)",
+                "Disable CCM_8 suites.")
+
+
+def check_fallback_scsv(res, host, port, supported):
+    if not ({"TLSv1.2", "TLSv1.3"} & set(supported)):
+        return
+    r = raw_tls(host, port, client_hello(TLS12_SUITES + [FALLBACK_SCSV], [ext_sni(host)], version=0x0302))
+    if r.outcome == "alert" and r.alert == 86:
+        res.add("tls.fallback_scsv", PASS, "TLS_FALLBACK_SCSV honoured (downgraded hello refused)")
+    elif r.outcome == "hello" and (r.version or 0) <= 0x0302:
+        res.add("tls.fallback_scsv", INFO, f"TLS_FALLBACK_SCSV ignored: a downgraded hello negotiated 0x{r.version:04x}"
+                " (protocol downgrade possible; no longer graded by SSL Labs)",
+                "Disable TLS 1.0/1.1, or upgrade the TLS stack.")
+    elif r.outcome in ("timeout", "error"):
+        res.add("tls.fallback_scsv", INCONCLUSIVE, f"Fallback SCSV probe got {r.describe()}")
+    else:
+        res.add("tls.fallback_scsv", PASS, f"Downgraded hello refused ({r.describe()})")
+
+
+def check_server_preference(res, host, port):
+    first = raw_tls(host, port, tls12_hello(host, suites=TLS12_SUITES))
+    last = raw_tls(host, port, tls12_hello(host, suites=TLS12_SUITES[::-1]))
+    if not all(r.outcome == "hello" and r.version == 0x0303 for r in (first, last)):
+        return
+    a, b = cipher_name(first.cipher), cipher_name(last.cipher)
+    if first.cipher == last.cipher:
+        res.facts["server_preference"] = True
+        res.add("tls.server_preference", PASS, f"Server enforces its TLS 1.2 cipher order (chose {a} both times)")
+        return
+    res.facts["server_preference"] = False
+    st, why = classify_cipher(b)
+    if st == PASS:
+        res.add("tls.server_preference", INFO, f"Server follows the client's TLS 1.2 cipher order ({a} / {b}); "
+                "fine while every accepted suite is strong")
+    else:
+        res.add("tls.server_preference", WARN, f"Server follows the client's TLS 1.2 cipher order and chose {b} "
+                f"({why}) for a client that prefers it", "Enforce server cipher order, or remove weak suites.")
+
+
+def check_grease(res, host, port):
+    base = raw_tls(host, port, tls12_hello(host))
+    if base.outcome != "hello":
+        return
+    hello = client_hello([GREASE] + TLS12_SUITES, [
+        ext(0x1A1A), ext_sni(host), ext_groups([0x2A2A] + DEFAULT_GROUPS), ext(EXT_POINTS, b"\x01\x00"),
+        ext(EXT_SIGALGS, _u16(_list16(SIG_ALGS))), ext(EXT_RENEG, b"\x00"), ext(EXT_EMS), ext(0x3A3A, b"\x00")])
+    r = raw_tls(host, port, hello)
+    if r.outcome == "hello":
+        res.add("tls.grease", PASS, "Tolerates GREASE values (RFC 8701)")
+    elif r.outcome in ("timeout", "error"):
+        res.add("tls.grease", INCONCLUSIVE, f"GREASE probe got {r.describe()}")
+    else:
+        res.add("tls.grease", WARN, f"Rejects a hello with GREASE values ({r.describe()}) but accepts one without: "
+                "breaks Chrome and other GREASE-sending clients", "Upgrade the TLS stack or middlebox.")
+
+
+# --------------------------------------------------------------------------
+# T14 session resumption and ticket lifetime
+# --------------------------------------------------------------------------
+def _resume(host, port, version):
+    """(session from a first handshake, whether a second handshake resumed it)."""
+    ctx = _legacy_ctx()
+    ctx.minimum_version = ctx.maximum_version = version
+    with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as s:
+            if version == ssl.TLSVersion.TLSv1_3:  # tickets arrive after the handshake
+                s.settimeout(1.0)
+                try:
+                    s.recv(1)
+                except (OSError, ssl.SSLError):
+                    pass
+            sess = s.session
+    if sess is None:
+        return None, False
+    with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host, session=sess) as s:
+            return sess, s.session_reused
+
+
+def analyze_resumption(res, label: str, sess, reused: bool):
+    ticket = bool(sess is not None and sess.has_ticket)
+    if reused:
+        res.add(f"tls.resumption.{label}", INFO, f"{label} session resumption works "
+                f"({'session ticket' if ticket else 'session ID'})")
+    else:
+        res.add(f"tls.resumption.{label}", INFO, f"{label} session not resumed"
+                + (" (ticket issued but not accepted)" if ticket else ""))
+    if ticket:
+        hint = sess.ticket_lifetime_hint
+        if hint > 86400:
+            res.add(f"tls.ticket_lifetime.{label}", WARN, f"{label} ticket lifetime hint {hint / 3600:.0f} h "
+                    "(over 24 h: a stolen ticket key decrypts more past traffic)",
+                    "Limit ticket lifetime to 24 h or less and rotate ticket keys daily.")
+        else:
+            res.add(f"tls.ticket_lifetime.{label}", PASS, f"{label} ticket lifetime hint {hint / 3600:.1f} h")
+
+
+def check_resumption(res, host, port, supported):
+    for label, ver in (("TLSv1.2", ssl.TLSVersion.TLSv1_2), ("TLSv1.3", ssl.TLSVersion.TLSv1_3)):
+        if label not in supported:
+            continue
+        try:
+            sess, reused = _resume(host, port, ver)
+        except (OSError, ssl.SSLError, ValueError) as e:
+            res.add(f"tls.resumption.{label}", INCONCLUSIVE, f"{label} resumption probe failed: {e}")
+            continue
+        analyze_resumption(res, label, sess, reused)
+
+
+# --------------------------------------------------------------------------
+# T21 profile compliance summary (Mozilla profiles)
+# --------------------------------------------------------------------------
+_MOZ_CURVE = {"x25519": "X25519", "secp256r1": "prime256v1", "x448": "X448"}
+
+
+def compliance_requirements(f: dict, cfg: dict) -> list[tuple[str, bool | None, str]]:
+    """(requirement, met? (None = not evaluated), deviation detail)."""
+    def subset(key, allowed, label):
+        if key not in f:
+            return (label, None, "")
+        extra = sorted(set(f[key]) - set(allowed))
+        return (label, not extra, ", ".join(extra))
+
+    out = [subset("tls_versions", cfg["tls_versions"], "protocols"),
+           subset("tls12_ciphers", cfg["ciphers"]["openssl"], "TLS 1.2 ciphers"),
+           subset("tls13_suites", cfg["ciphersuites"], "TLS 1.3 suites")]
+    if "groups" in f:
+        named = [_MOZ_CURVE.get(g, g) for g in f["groups"]]
+        extra = sorted(set(named) - set(cfg["tls_curves"]))
+        out.append(("key exchange groups", not extra, ", ".join(extra)))
+    else:
+        out.append(("key exchange groups", None, ""))
+    alg = f.get("cert_alg")
+    out.append(("certificate type", None if alg is None else alg in cfg["certificate_types"], alg or ""))
+    if alg == "ecdsa":
+        c = _MOZ_CURVE.get(f.get("cert_curve", ""), f.get("cert_curve", ""))
+        out.append(("certificate curve", c in cfg["certificate_curves"], c))
+    if alg == "rsa" and cfg.get("rsa_key_size"):
+        out.append(("RSA key size", f["cert_bits"] >= cfg["rsa_key_size"], f"{f['cert_bits']} bits"))
+    sig = f.get("cert_sigalg")
+    out.append(("certificate signature", None if sig is None else sig in cfg["certificate_signatures"], sig or ""))
+    life = f.get("cert_lifetime_days")
+    out.append(("certificate lifetime", None if life is None else life <= cfg["maximum_certificate_lifespan"],
+                f"{life} days > {cfg['maximum_certificate_lifespan']}"))
+    if "dhe_bits" in f and f["dhe_bits"]:
+        need = cfg.get("dh_param_size")
+        out.append(("DHE parameters", bool(need) and f["dhe_bits"] >= need,
+                    f"DHE {f['dhe_bits']} bits" + ("" if need else " (profile allows no DHE)")))
+    age = f.get("hsts_age")
+    out.append(("HSTS max-age", None if age is None else age >= cfg["hsts_min_age"], f"{age}s < {cfg['hsts_min_age']}s"))
+    if cfg.get("ocsp_staple"):
+        out.append(("OCSP stapling", None, ""))
+    return out
+
+
+def check_compliance(res, profile):
+    cfg = profile.guideline
+    if not cfg:
+        return
+    reqs = compliance_requirements(res.facts, cfg)
+    met = [r for r in reqs if r[1] is True]
+    bad = [r for r in reqs if r[1] is False]
+    unknown = [r[0] for r in reqs if r[1] is None]
+    tail = f" Not evaluated: {', '.join(unknown)}." if unknown else ""
+    if bad:
+        res.add("profile.compliance", WARN, f"Deviates from {profile.name} on {len(bad)} of {len(met) + len(bad)} "
+                "evaluated requirements: " + "; ".join(f"{n} ({d})" for n, _, d in bad) + "." + tail,
+                "See the individual findings; or grade against a profile that matches the intended clients.")
+    else:
+        res.add("profile.compliance", PASS, f"Meets all {len(met)} evaluated {profile.name} requirements." + tail)
+
+
 def check_protocols(res, host, port, profile=None):
     p = profile or BASELINE
     supported = []
@@ -981,6 +1213,7 @@ def check_protocols(res, host, port, profile=None):
             res.add("tls.TLSv1.2", INFO, "TLS 1.2 not supported (fine if 1.3-only)")
         else:
             res.add(f"tls.{name}", PASS, f"{name} rejected")
+    res.facts["tls_versions"] = list(supported)
     return supported
 
 
@@ -1025,6 +1258,7 @@ def check_ciphers(res, host, port, supported, profile=None):
     p = profile or BASELINE
     versions = [v for v in ("TLSv1.2", "TLSv1.1", "TLSv1.0") if v in supported]
     if not versions:
+        res.facts["tls12_ciphers"] = []
         res.add("cipher.enum", SKIP, "No TLS <=1.2 protocol accepted; nothing to enumerate")
         return
     accepted = set()
@@ -1039,6 +1273,7 @@ def check_ciphers(res, host, port, supported, profile=None):
                 accepted.add(cipher)
             except (ssl.SSLError, OSError, ValueError):
                 continue
+    res.facts["tls12_ciphers"] = sorted(accepted)
     if not accepted:
         res.add("cipher.enum", INFO, "No TLS 1.2 ciphers negotiated from local cipher list")
         return
@@ -1128,6 +1363,7 @@ def check_dhe(res, host, port):
         if r.outcome in ("timeout", "error"):
             res.add("tls.dhe", INCONCLUSIVE, f"DHE probe got {r.describe()}")
         else:
+            res.facts["dhe_bits"] = 0
             res.add("tls.dhe", PASS, "DHE key exchange not accepted (ECDHE only)")
         return
     ske = _ske(r)
@@ -1137,6 +1373,7 @@ def check_dhe(res, host, port):
         return
     pv, gv = params
     bits = pv.bit_length()
+    res.facts["dhe_bits"] = bits
     known = _well_known_shape(pv)
     what = f"DHE group {bits} bits ({'well-known RFC 2409/3526/7919-style prime' if known else 'custom prime'})"
     if bits < 1024:
@@ -1183,6 +1420,7 @@ def check_groups(res, host, port) -> list[int] | None:
     if groups is None:
         res.add("tls.groups", SKIP, f"TLS 1.3 named groups not enumerated ({why})")
     else:
+        res.facts["groups"] = [group_name(g) for g in groups]
         res.add("tls.groups", INFO, "TLS 1.3 groups accepted: " + (", ".join(map(group_name, groups)) or "none"))
         hybrid = [g for g in HYBRID_GROUPS if g in groups]
         if KYBER_DRAFT in groups:
@@ -1278,7 +1516,7 @@ def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
         conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
     try:
         # Accept-Encoding: gzip lets the BREACH check see whether the server compresses.
-        conn.request("GET", path, headers={"User-Agent": "crypto-audit/1.0", "Accept-Encoding": "gzip"})
+        conn.request("GET", path, headers={"User-Agent": f"crypto-audit/{TOOL_VERSION}", "Accept-Encoding": "gzip"})
         r = conn.getresponse()
         body = r.read(MAX_BODY)
         if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
@@ -1678,6 +1916,8 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
                 "Re-run when the site responds; check WAF/rate limits.")
         return
     hsts = headers.get("Strict-Transport-Security")
+    m = re.search(r"max-age=\"?(\d+)", hsts or "")
+    res.facts["hsts_age"] = int(m.group(1)) if m else 0
     if not hsts:
         res.add("http.hsts", WARN, "No Strict-Transport-Security header",
                 "Add 'Strict-Transport-Security: max-age=31536000; includeSubDomains'.")
@@ -1755,10 +1995,16 @@ def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_po
     check_legacy_ssl(res, host, port)
     check_tls12_extensions(res, host, port)
     check_dhe(res, host, port)
+    check_tls13_suites(res, host, port)
+    check_fallback_scsv(res, host, port, supported)
+    check_server_preference(res, host, port)
+    check_grease(res, host, port)
+    check_resumption(res, host, port, supported)
     check_ciphers(res, host, port, supported, profile=p)
     groups = check_groups(res, host, port)
     check_pq(res, host, port, openssl_bin, profile=p, groups=groups)
     check_http(res, host, port, http_port, cafile, insecure, profile=p)
+    check_compliance(res, p)
     return res
 
 
@@ -2845,6 +3091,200 @@ def refs_html(f: Finding) -> str:
     return f"<br><small>refs: {html.escape(', '.join(f.refs))}</small>" if f.refs else ""
 
 
+# --------------------------------------------------------------------------
+# X3 CBOM export (CycloneDX 1.6 cryptographic-asset components)
+# --------------------------------------------------------------------------
+# name: (primitive, mode, parameterSetIdentifier, classicalSecurityLevel, nistQuantumSecurityLevel, cryptoFunctions)
+# Quantum levels: classical public-key = 0; AES-128 = 1, AES-256 = 5 (NIST PQ categories); SHA-256 = 2,
+# SHA-384 = 4; ML-KEM-512/768/1024 = 1/3/5; hybrids take their ML-KEM level. Broken algorithms get 0.
+_ALG = {
+    "AES-128-GCM": ("ae", "gcm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-256-GCM": ("ae", "gcm", "256", 256, 5, ["encrypt", "decrypt"]),
+    "AES-128-CCM": ("ae", "ccm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-128-CCM-8": ("ae", "ccm", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-128-CBC": ("block-cipher", "cbc", "128", 128, 1, ["encrypt", "decrypt"]),
+    "AES-256-CBC": ("block-cipher", "cbc", "256", 256, 5, ["encrypt", "decrypt"]),
+    "ChaCha20-Poly1305": ("ae", None, "256", 256, 5, ["encrypt", "decrypt"]),
+    "3DES-CBC": ("block-cipher", "cbc", "168", 112, 0, ["encrypt", "decrypt"]),
+    "RC4": ("stream-cipher", None, "128", 0, 0, ["encrypt", "decrypt"]),
+    "HMAC-SHA1": ("mac", None, None, 128, 0, ["tag"]),
+    "HMAC-MD5": ("mac", None, None, 0, 0, ["tag"]),
+    "HMAC-SHA256": ("mac", None, None, 256, 2, ["tag"]),
+    "HMAC-SHA384": ("mac", None, None, 384, 4, ["tag"]),
+    "SHA-256": ("hash", None, "256", 128, 2, ["digest", "keyderive"]),
+    "SHA-384": ("hash", None, "384", 192, 4, ["digest", "keyderive"]),
+    "ECDHE": ("key-agree", None, None, None, 0, ["keygen"]),
+    "DHE": ("key-agree", None, None, None, 0, ["keygen"]),
+    "RSA key transport": ("pke", None, None, None, 0, ["encapsulate", "decapsulate"]),
+    "ECDSA": ("signature", None, None, None, 0, ["sign", "verify"]),
+    "RSA": ("signature", None, None, None, 0, ["sign", "verify"]),
+    "x25519": ("key-agree", None, None, 128, 0, ["keygen"]),
+    "x448": ("key-agree", None, None, 224, 0, ["keygen"]),
+    "secp256r1": ("key-agree", None, None, 128, 0, ["keygen"]),
+    "secp384r1": ("key-agree", None, None, 192, 0, ["keygen"]),
+    "secp521r1": ("key-agree", None, None, 256, 0, ["keygen"]),
+    "ffdhe2048": ("key-agree", None, "2048", 103, 0, ["keygen"]),
+    "ffdhe3072": ("key-agree", None, "3072", 125, 0, ["keygen"]),
+    "ffdhe4096": ("key-agree", None, "4096", 150, 0, ["keygen"]),
+    "ffdhe6144": ("key-agree", None, "6144", 175, 0, ["keygen"]),
+    "ffdhe8192": ("key-agree", None, "8192", 192, 0, ["keygen"]),
+    "MLKEM512": ("kem", None, "512", 128, 1, ["encapsulate", "decapsulate"]),
+    "MLKEM768": ("kem", None, "768", 192, 3, ["encapsulate", "decapsulate"]),
+    "MLKEM1024": ("kem", None, "1024", 256, 5, ["encapsulate", "decapsulate"]),
+    "X25519MLKEM768": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+    "SecP256r1MLKEM768": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+    "SecP384r1MLKEM1024": ("kem", None, "1024", 192, 5, ["encapsulate", "decapsulate"]),
+    "X25519Kyber768Draft00": ("kem", None, "768", 128, 3, ["encapsulate", "decapsulate"]),
+}
+# Status of the algorithm itself (not of the suites using it); names not in _ALG take their suite's status.
+_ALG_STATUS = {"3DES-CBC": FAIL, "RC4": FAIL, "HMAC-MD5": FAIL, "AES-128-CBC": WARN, "AES-256-CBC": WARN,
+               "RSA key transport": WARN, "AES-128-CCM-8": WARN, "X25519Kyber768Draft00": WARN}
+_CODE_BY_NAME = {v: k for k, v in {**CIPHER_NAMES, **TLS13_SUITE_NAMES}.items()}
+
+
+def suite_algorithms(name: str) -> list[str]:
+    """Algorithms making up a TLS suite (OpenSSL TLS 1.2 name or IANA TLS 1.3 name)."""
+    if name.startswith("TLS_"):
+        bulk = {"TLS_AES_128_GCM_SHA256": "AES-128-GCM", "TLS_AES_256_GCM_SHA384": "AES-256-GCM",
+                "TLS_CHACHA20_POLY1305_SHA256": "ChaCha20-Poly1305", "TLS_AES_128_CCM_SHA256": "AES-128-CCM",
+                "TLS_AES_128_CCM_8_SHA256": "AES-128-CCM-8"}.get(name, name)
+        return [bulk, "SHA-384" if name.endswith("SHA384") else "SHA-256"]
+    out = []
+    if name.startswith("ECDHE-"):
+        out.append("ECDHE")
+    elif name.startswith(("DHE-", "EDH-")):
+        out.append("DHE")
+    elif not re.match(r"^(?:ADH|AECDH|PSK|SRP|DH|ECDH)-", name):
+        out.append("RSA key transport")
+    if "-ECDSA-" in name:
+        out.append("ECDSA")
+    elif re.match(r"^(?:ECDHE|DHE|EDH)-RSA-", name):
+        out.append("RSA")
+    m = re.search(r"AES(128|256)?-GCM", name)
+    aead = bool(m) or "CHACHA20" in name
+    if m:
+        out.append(f"AES-{m.group(1) or '128'}-GCM")
+    elif "CHACHA20" in name:
+        out.append("ChaCha20-Poly1305")
+    elif (m := re.search(r"AES(128|256)", name)):
+        out.append(f"AES-{m.group(1)}-CBC")
+    elif "DES-CBC3" in name:
+        out.append("3DES-CBC")
+    elif "RC4" in name:
+        out.append("RC4")
+    else:
+        out.append(re.sub(r"-(?:SHA\d*|MD5)$", "", name.split("-", 1)[-1]) or name)
+    tail = name.rsplit("-", 1)[-1]
+    if aead:
+        out.append("SHA-384" if tail == "SHA384" else "SHA-256")
+    else:
+        out.append({"SHA": "HMAC-SHA1", "MD5": "HMAC-MD5", "SHA256": "HMAC-SHA256",
+                    "SHA384": "HMAC-SHA384"}.get(tail, "HMAC-SHA1"))
+    return out
+
+
+def _alg_component(ref, name, status, extra_props=None):
+    prim, mode, param, classical, quantum, funcs = _ALG.get(name, ("unknown", None, None, None, None, ["unknown"]))
+    ap = {"primitive": prim, "executionEnvironment": "unknown", "implementationPlatform": "unknown",
+          "cryptoFunctions": funcs}
+    if mode:
+        ap["mode"] = mode
+    if param:
+        ap["parameterSetIdentifier"] = param
+    if classical is not None:
+        ap["classicalSecurityLevel"] = classical
+    if quantum is not None:
+        ap["nistQuantumSecurityLevel"] = quantum
+    ap.update(extra_props or {})
+    return {"type": "cryptographic-asset", "bom-ref": ref, "name": name,
+            "cryptoProperties": {"assetType": "algorithm", "algorithmProperties": ap},
+            "properties": [{"name": "crypto-audit:status", "value": status}]}
+
+
+def _worst(*statuses) -> str:
+    return max(statuses, key=SEVERITY_ORDER.get, default=PASS)
+
+
+def build_cbom(results, now: dt.datetime | None = None) -> dict:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    components, services, deps = [], [], []
+    for r in results:
+        if r.kind != "site" or not r.facts:
+            continue
+        f, t = r.facts, r.target
+        by = {x.check: x.status for x in r.findings}
+        algs: dict[str, dict] = {}
+
+        def alg(name, status=PASS, extra=None):
+            ref = f"{t}/algorithm/{name}"
+            if ref in algs:
+                p = algs[ref]["properties"][0]
+                p["value"] = _worst(p["value"], status)
+            else:
+                algs[ref] = _alg_component(ref, name, status, extra)
+            return ref
+
+        svc = f"{t}/service"
+        services.append({"bom-ref": svc, "name": t, "endpoints": [f"https://{t}"]})
+        svc_deps = []
+        group_refs = [alg(g, _ALG_STATUS.get(g, PASS)) for g in f.get("groups", [])]
+        versions = list(f.get("tls_versions", []))
+        versions += [v for v in ("SSLv2", "SSLv3") if by.get(f"tls.{v}") == FAIL]
+        for v in versions:
+            suites = (f.get("tls12_ciphers", []) if v == "TLSv1.2" else
+                      f.get("tls13_suites", []) if v == "TLSv1.3" else [])
+            cs, proto_algs = [], []
+            for name in suites:
+                st = PASS if name.startswith("TLS_") else classify_cipher(name)[0]
+                refs = [alg(a, _ALG_STATUS.get(a, PASS if a in _ALG else st)) for a in suite_algorithms(name)]
+                proto_algs += refs
+                item = {"name": name, "algorithms": refs}
+                code = _CODE_BY_NAME.get(name)
+                if code is not None:
+                    item["identifiers"] = [f"0x{code >> 8:02X}", f"0x{code & 0xFF:02X}"]
+                cs.append(item)
+            pref = f"{t}/protocol/{v}"
+            pp = {"type": "tls", "version": v.replace("TLSv", "").replace("SSLv", "")}
+            if cs:
+                pp["cipherSuites"] = cs
+            if v == "TLSv1.3" and group_refs:
+                pp["cryptoRefArray"] = group_refs
+                proto_algs += group_refs
+            components.append({"type": "cryptographic-asset", "bom-ref": pref, "name": v,
+                               "cryptoProperties": {"assetType": "protocol", "protocolProperties": pp},
+                               "properties": [{"name": "crypto-audit:status", "value": by.get(f"tls.{v}", PASS)}]})
+            deps.append({"ref": pref, "dependsOn": list(dict.fromkeys(proto_algs))})
+            svc_deps.append(pref)
+        if "cert_alg" in f:
+            key_name = {"rsa": f"RSA-{f['cert_bits']}", "ecdsa": f"ECDSA-{f.get('cert_curve', '')}",
+                        "eddsa": "EdDSA", "dsa": f"DSA-{f['cert_bits']}"}.get(f["cert_alg"], f["cert_alg"])
+            key_ref = alg(key_name, by.get("cert.key", PASS),
+                          {"primitive": "signature", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0}
+                          | ({"curve": f["cert_curve"]} if f.get("cert_curve") else {}))
+            sig_ref = alg(f.get("cert_sigalg", "unknown"), by.get("cert.sighash", PASS),
+                          {"primitive": "signature", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0})
+            cref = f"{t}/certificate/{f.get('cert_sha256', 'leaf')[:16]}"
+            cert_status = _worst(*(s for c, s in by.items() if c.startswith("cert.")))
+            components.append({"type": "cryptographic-asset", "bom-ref": cref, "name": f.get("cert_subject") or t,
+                               "cryptoProperties": {"assetType": "certificate", "certificateProperties": {
+                                   "subjectName": f.get("cert_subject", ""), "issuerName": f.get("cert_issuer", ""),
+                                   "notValidBefore": f.get("cert_not_before"),
+                                   "notValidAfter": f.get("cert_not_after"),
+                                   "signatureAlgorithmRef": sig_ref, "subjectPublicKeyRef": key_ref,
+                                   "certificateFormat": "X.509", "certificateExtension": "crt"}},
+                               "properties": [{"name": "crypto-audit:status", "value": cert_status},
+                                              {"name": "crypto-audit:sha256", "value": f.get("cert_sha256", "")}]})
+            deps.append({"ref": cref, "dependsOn": [key_ref, sig_ref]})
+            svc_deps.append(cref)
+        components += algs.values()
+        deps.append({"ref": svc, "dependsOn": svc_deps})
+    return {"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
+            "metadata": {"timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "tools": {"components": [{"type": "application", "name": "crypto_audit",
+                                                   "version": TOOL_VERSION}]}},
+            "components": components, "services": services, "dependencies": deps}
+
+
 def write_html(results, path):
     rows = []
     for r in results:
@@ -2896,6 +3336,7 @@ def main(argv=None):
     ap.add_argument("--openssl", default="openssl", help="OpenSSL 3.5+ binary for the ML-KEM check")
     ap.add_argument("--json", help="write JSON report")
     ap.add_argument("--html", help="write HTML report")
+    ap.add_argument("--cbom", metavar="FILE", help="write a CycloneDX 1.6 CBOM (cryptographic inventory) of the sites")
     ap.add_argument("--profile", default="baseline", choices=available_profiles(),
                     help="grading baseline for site checks (default: baseline)")
     ap.add_argument("--as-of", metavar="YYYY-MM-DD",
@@ -2931,6 +3372,9 @@ def main(argv=None):
             json.dump([{**asdict(r), "worst": r.worst} for r in results], fh, indent=2)
     if a.html:
         write_html(results, a.html)
+    if a.cbom:
+        with open(a.cbom, "w", encoding="utf-8") as fh:
+            json.dump(build_cbom(results), fh, indent=2)
     return exit_code(results, a.fail_on)
 
 

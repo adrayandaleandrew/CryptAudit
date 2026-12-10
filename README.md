@@ -53,7 +53,8 @@ ipa  builds/MyApp.ipa
 | `--openssl BIN` | OpenSSL 3.5+ binary for the hybrid ML-KEM check. |
 | `--profile NAME` | Grading baseline for site checks: `baseline` (default), `mozilla-intermediate`, `mozilla-modern`, `nist`. See [Profiles](#profiles). |
 | `--as-of YYYY-MM-DD` | Evaluate certificate dates and dated rules at this date, e.g. to preview NIST IR 8547 deadlines. |
-| `--json FILE` / `--html FILE` | Also write a JSON / HTML report. |
+| `--json FILE` / `--html FILE` | Also write a JSON / HTML report. The JSON includes each site's measured `facts` (protocols, cipher and group lists, key sizes). |
+| `--cbom FILE` | Also write a CycloneDX 1.6 CBOM (cryptographic bill of materials) of the sites: each protocol, cipher suite algorithm, key exchange group and certificate as a `cryptographic-asset`, with quantum security level (0 for classical, 3 for ML-KEM-768) and the audit status in `properties`; linked service → protocol → algorithms. Useful as a cryptographic inventory (PCI DSS 12.3.3). |
 | `--fail-on {fail,warn,none}` | Exit-code threshold (default `fail`). |
 | `--no-color` | Disable colored output (colors are also off when not on a TTY). |
 | `-v`, `--verbose` | Also show PASS and SKIP findings. |
@@ -77,7 +78,7 @@ Profiles live in `profiles/profiles.json` as data. Each sets thresholds and can 
 | `mozilla-modern` | As above but TLS 1.3 only, ECDSA certificates, lifetime <= 90 days. |
 | `nist` | NIST IR 8547: classical signatures and key exchange are WARN from 2031-01-01 and FAIL from 2036-01-01. Combine with `--as-of` to preview. |
 
-With a non-default profile or `--as-of`, each site result starts with an INFO line naming the profile. `--as-of` moves certificate dates and rule dates only; handshakes are always live.
+With a non-default profile or `--as-of`, each site result starts with an INFO line naming the profile. Mozilla profiles also end each site with a `profile.compliance` summary: PASS when every requirement that was measured is met, otherwise WARN listing each deviation (protocols, TLS 1.2 ciphers, TLS 1.3 suites, key exchange groups, certificate type, curve, signature, lifetime and RSA size, DHE size, HSTS). Anything not measured, such as OCSP stapling, is named as not evaluated. `--as-of` moves certificate dates and rule dates only; handshakes are always live.
 
 ## What it checks
 
@@ -92,6 +93,9 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **TLS 1.2 handshake features** (one raw TLS 1.2 hello; SKIP on TLS 1.3-only servers): compression accepted (FAIL, CRIME), no secure renegotiation `renegotiation_info` (WARN), no Extended Master Secret (WARN), heartbeat extension enabled (INFO, Heartbleed precondition; the bug itself is never tested)
 - **Ciphers:** lists every TLS ≤1.2 cipher the server accepts and labels each one as weak (RC4, DES, NULL, EXPORT, anon and so on), without forward secrecy, CBC (non-AEAD), or strong
 - **Named groups and post-quantum:** every TLS 1.3 group the server accepts (classical, ffdhe, pure ML-KEM, the hybrids X25519MLKEM768 / SecP256r1MLKEM768 / SecP384r1MLKEM1024 and the obsolete Kyber draft 0x6399), found with one HelloRetryRequest probe per group, so no local ML-KEM support is needed. Hybrid ML-KEM missing is INFO (WARN under Mozilla profiles), since it is a recommendation rather than a vulnerability; only the Kyber draft is WARN; whether the server prefers hybrid is INFO. Deprecated TLS 1.2 curves such as secp224r1 are WARN. Without TLS 1.3, the hybrid check falls back to `openssl s_client` (OpenSSL 3.5+)
+- **TLS 1.3 suites:** each suite accepted (INFO); `TLS_AES_128_CCM_8_SHA256` is WARN
+- **Downgrade and interoperability:** TLS_FALLBACK_SCSV ignored (INFO; SSL Labs no longer grades it), server following the client's TLS 1.2 cipher order (WARN when that lets a weak suite be chosen, INFO when every suite is strong), GREASE intolerance (WARN)
+- **Session resumption:** whether TLS 1.2 and 1.3 sessions resume (INFO) and ticket lifetime hints over 24 h (WARN)
 - **DHE parameters:** prime size under 1024 bits (FAIL, Logjam) or 2048 (WARN), whether it has the well-known RFC 2409/3526/7919 shape, and whether it is a safe prime (WARN if not)
 - **HTTP:** HSTS present with `max-age` ≥ 180 days, `Secure` and `HttpOnly` set on cookies, and plain HTTP redirecting to HTTPS
 - **HSTS preload:** when the `preload` directive is present, `max-age` ≥ 31536000 and `includeSubDomains` are required (WARN otherwise)

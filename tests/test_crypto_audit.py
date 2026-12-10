@@ -373,7 +373,11 @@ def strong_server(tmp_path_factory):
             self.send_header("Location", f"https://{HOST}:{port}/")
             self.end_headers()
 
-    srv = http.server.ThreadingHTTPServer((HOST, port), H)
+    class Quiet(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            pass  # raw probes close connections mid-handshake on purpose
+
+    srv = Quiet((HOST, port), H)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")
@@ -2894,7 +2898,7 @@ def tls_server(ctx):
 def server_ctx(tmp_path):
     stops = []
 
-    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None):
+    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None, min_version=None):
         key = key or ec.generate_private_key(ec.SECP256R1())
         crt, k = _write_pair(tmp_path, f"k{len(stops)}", key, make_cert(key, -1, 30))
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -2912,6 +2916,8 @@ def server_ctx(tmp_path):
             ctx.load_dh_params(str(pem))
         if max_version:
             ctx.maximum_version = max_version
+        if min_version:
+            ctx.minimum_version = min_version
         port, stop = tls_server(ctx)
         stops.append(stop)
         return port
@@ -3008,3 +3014,284 @@ def test_probable_prime_and_shape():
     assert ca._is_probable_prime(2**127 - 1) and not ca._is_probable_prime(2**127 + 1)
     assert not ca._is_probable_prime(561)  # Carmichael number
     assert ca._well_known_shape((1 << 1024) - 1) and not ca._well_known_shape((1 << 1023) + 1)
+
+
+# ---------------- T17: TLS 1.3 suites, fallback SCSV, preference, GREASE ----------------
+def test_tls13_suites_local(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, HOST, strong_server.port)
+    assert r.facts["tls13_suites"] == ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                                       "TLS_CHACHA20_POLY1305_SHA256"]
+    assert statuses(r) == {"tls13.suites": ca.INFO}
+
+
+def test_tls13_ccm8_and_skip(monkeypatch):
+    def fake(h, p, hello):
+        code = struct.unpack_from("!H", hello, 9 + 2 + 32 + 1 + 32 + 2)[0]  # the single suite offered
+        return ca.RawHello(outcome="hello", cipher=code, hrr=True, version=0x0304)
+    monkeypatch.setattr(ca, "raw_tls", fake)
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, "h", 443)
+    assert statuses(r) == {"tls13.suites": ca.INFO, "tls13.ccm8": ca.WARN}
+    monkeypatch.setattr(ca, "raw_tls", lambda h, p, hello: ca.RawHello(outcome="alert", alert=70))
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, "h", 443)
+    assert statuses(r) == {"tls13.suites": ca.SKIP} and "tls13_suites" not in r.facts
+
+
+def test_fallback_scsv(strong_server, server_ctx, canned):
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, strong_server.port, ["TLSv1.2", "TLSv1.3"])  # TLS 1.1 off: refused anyway
+    assert statuses(r) == {"tls.fallback_scsv": ca.PASS} and "protocol_version" in r.findings[0].detail
+    # A server that still allows TLS 1.1 refuses the downgraded hello only because of the SCSV.
+    port = server_ctx(ciphers="ALL:@SECLEVEL=0", min_version=ssl.TLSVersion.TLSv1_1)
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, port, ["TLSv1.1", "TLSv1.2", "TLSv1.3"])
+    assert statuses(r) == {"tls.fallback_scsv": ca.PASS} and "honoured" in r.findings[0].detail
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, canned(server_hello(version=0x0302) + HELLO_DONE), ["TLSv1.2"])
+    assert statuses(r) == {"tls.fallback_scsv": ca.INFO}
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, 1, ["TLSv1.1"])          # nothing above 1.1: not applicable
+    assert r.findings == []
+
+
+def test_server_preference_enforced(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_server_preference(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.server_preference": ca.PASS} and r.facts["server_preference"] is True
+
+
+@pytest.mark.parametrize("ciphers,expected", [("ECDHE+AESGCM", ca.INFO), ("ECDHE+AESGCM:ECDHE+AES+SHA", ca.WARN)])
+def test_server_preference_client_order(server_ctx, monkeypatch, ciphers, expected):
+    orig = ssl.SSLContext.load_cert_chain
+
+    def no_pref(self, *a, **k):  # Python servers default to server preference; turn it off
+        self.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE
+        return orig(self, *a, **k)
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", no_pref)
+    port = server_ctx(ciphers=ciphers, max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    ca.check_server_preference(r, HOST, port)
+    assert statuses(r) == {"tls.server_preference": expected} and r.facts["server_preference"] is False
+
+
+def test_grease(strong_server, canned):
+    r = ca.TargetResult("site", "x")
+    ca.check_grease(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.grease": ca.PASS}
+    port = canned(lambda req: alert(47) if b"\x0a\x0a" in req else server_hello() + HELLO_DONE)
+    r = ca.TargetResult("site", "x")
+    ca.check_grease(r, HOST, port)
+    assert statuses(r) == {"tls.grease": ca.WARN}
+
+
+# ---------------- T14: resumption ----------------
+def test_resumption_local(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_resumption(r, HOST, strong_server.port, ["TLSv1.2", "TLSv1.3"])
+    s = statuses(r)
+    assert s["tls.resumption.TLSv1.2"] == ca.INFO and s["tls.resumption.TLSv1.3"] == ca.INFO
+    assert all("resumption works" in f.detail for f in r.findings if f.check.startswith("tls.resumption"))
+    assert s.get("tls.ticket_lifetime.TLSv1.3") == ca.PASS
+
+
+@pytest.mark.parametrize("hint,expected", [(7200, ca.PASS), (172800, ca.WARN)])
+def test_ticket_lifetime(hint, expected):
+    r = ca.TargetResult("site", "x")
+    ca.analyze_resumption(r, "TLSv1.2", SimpleNamespace(has_ticket=True, ticket_lifetime_hint=hint), True)
+    assert statuses(r) == {"tls.resumption.TLSv1.2": ca.INFO, "tls.ticket_lifetime.TLSv1.2": expected}
+    r = ca.TargetResult("site", "x")
+    ca.analyze_resumption(r, "TLSv1.2", SimpleNamespace(has_ticket=False, ticket_lifetime_hint=0), False)
+    assert statuses(r) == {"tls.resumption.TLSv1.2": ca.INFO} and "not resumed" in r.findings[0].detail
+
+
+# ---------------- T21: profile compliance ----------------
+MOZ_OK = {"tls_versions": ["TLSv1.2", "TLSv1.3"], "tls12_ciphers": ["ECDHE-ECDSA-AES128-GCM-SHA256"],
+          "tls13_suites": ["TLS_AES_128_GCM_SHA256"], "groups": ["x25519", "secp256r1", "X25519MLKEM768"],
+          "cert_alg": "ecdsa", "cert_curve": "secp256r1", "cert_bits": 256, "cert_sigalg": "ecdsa-with-SHA256",
+          "cert_lifetime_days": 90, "dhe_bits": 0, "hsts_age": 63072000}
+
+
+def compliance(facts, profile="mozilla-intermediate"):
+    r = ca.TargetResult("site", "x")
+    r.facts.update(facts)
+    ca.check_compliance(r, ca.load_profile(profile))
+    return r
+
+
+def test_compliance_pass_and_not_evaluated():
+    r = compliance(MOZ_OK)
+    assert statuses(r) == {"profile.compliance": ca.PASS}
+    assert "Not evaluated: OCSP stapling" in r.findings[0].detail
+
+
+def test_compliance_deviations():
+    bad = {**MOZ_OK, "tls_versions": ["TLSv1.1", "TLSv1.2"], "groups": ["x25519", "secp521r1"],
+           "dhe_bits": 1024, "hsts_age": 0}
+    d = compliance(bad).findings[0]
+    assert d.status == ca.WARN and "on 4 of" in d.detail
+    for part in ("protocols (TLSv1.1)", "key exchange groups (secp521r1)", "DHE parameters (DHE 1024 bits)",
+                 "HSTS max-age (0s"):
+        assert part in d.detail
+
+
+def test_compliance_modern_rejects_rsa_and_tls12():
+    d = compliance({**MOZ_OK, "cert_alg": "rsa", "cert_bits": 2048, "cert_sigalg": "sha256WithRSAEncryption"},
+                   "mozilla-modern").findings[0]
+    assert d.status == ca.WARN and "protocols (TLSv1.2)" in d.detail and "certificate type (rsa)" in d.detail
+
+
+def test_compliance_only_for_mozilla_profiles():
+    assert compliance(MOZ_OK, "baseline").findings == [] and compliance(MOZ_OK, "nist").findings == []
+
+
+def test_compliance_missing_facts_not_evaluated():
+    d = compliance({"tls_versions": ["TLSv1.3"]}).findings[0]
+    assert d.status == ca.PASS and "Meets all 1 evaluated" in d.detail and "TLS 1.2 ciphers" in d.detail
+
+
+def test_cert_facts_recorded():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 30), now=NOW)
+    f = r.facts
+    assert f["cert_alg"] == "ecdsa" and f["cert_curve"] == "secp256r1" and f["cert_sigalg"] == "ecdsa-with-SHA256"
+    assert f["cert_lifetime_days"] == 31 and len(f["cert_sha256"]) == 64
+
+
+# ---------------- X3: CBOM (CycloneDX 1.6) ----------------
+# Constraints copied from bom-1.6.schema.json (CycloneDX/specification, tag 1.6): every crypto object has
+# additionalProperties false, so unknown keys would make the BOM invalid.
+CDX = {
+    "top": {"$schema", "bomFormat", "specVersion", "serialNumber", "version", "metadata", "components", "services",
+            "externalReferences", "dependencies", "compositions", "vulnerabilities", "annotations", "formulation",
+            "declarations", "definitions", "properties", "signature"},
+    "cryptoProperties": {"assetType", "algorithmProperties", "certificateProperties",
+                         "relatedCryptoMaterialProperties", "protocolProperties", "oid"},
+    "algorithmProperties": {"primitive", "parameterSetIdentifier", "curve", "executionEnvironment",
+                            "implementationPlatform", "certificationLevel", "mode", "padding", "cryptoFunctions",
+                            "classicalSecurityLevel", "nistQuantumSecurityLevel"},
+    "certificateProperties": {"subjectName", "issuerName", "notValidBefore", "notValidAfter", "signatureAlgorithmRef",
+                              "subjectPublicKeyRef", "certificateFormat", "certificateExtension"},
+    "protocolProperties": {"type", "version", "cipherSuites", "ikev2TransformTypes", "cryptoRefArray"},
+    "cipherSuite": {"name", "algorithms", "identifiers"},
+    "dependency": {"ref", "dependsOn", "provides"},
+    "assetType": {"algorithm", "certificate", "protocol", "related-crypto-material"},
+    "primitive": {"drbg", "mac", "block-cipher", "stream-cipher", "signature", "hash", "pke", "xof", "kdf",
+                  "key-agree", "kem", "ae", "combiner", "other", "unknown"},
+    "mode": {"cbc", "ecb", "ccm", "gcm", "cfb", "ofb", "ctr", "other", "unknown"},
+    "cryptoFunctions": {"generate", "keygen", "encrypt", "decrypt", "digest", "tag", "keyderive", "sign", "verify",
+                        "encapsulate", "decapsulate", "other", "unknown"},
+    "executionEnvironment": {"software-plain-ram", "software-encrypted-ram", "software-tee", "hardware", "other",
+                             "unknown"},
+    "implementationPlatform": {"generic", "x86_32", "x86_64", "armv7-a", "armv7-m", "armv8-a", "armv8-m", "armv9-a",
+                               "armv9-m", "s390x", "ppc64", "ppc64le", "other", "unknown"},
+    "protocolType": {"tls", "ssh", "ipsec", "ike", "sstp", "wpa", "other", "unknown"},
+}
+
+
+def validate_cbom(bom):
+    assert set(bom) <= CDX["top"] and bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6"
+    assert re.fullmatch(r"urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", bom["serialNumber"])
+    assert set(bom["metadata"]["tools"]) <= {"components", "services"}   # 1.6 object form, not the legacy array
+    refs = [c["bom-ref"] for c in bom["components"]] + [s["bom-ref"] for s in bom["services"]]
+    assert len(refs) == len(set(refs)), "bom-refs must be unique"
+    refs = set(refs)
+    for c in bom["components"]:
+        assert c["type"] == "cryptographic-asset" and c["name"]
+        cp = c["cryptoProperties"]
+        assert set(cp) <= CDX["cryptoProperties"] and cp["assetType"] in CDX["assetType"]
+        for p in c.get("properties", []):
+            assert set(p) <= {"name", "value"} and isinstance(p["value"], str)
+        if "algorithmProperties" in cp:
+            ap = cp["algorithmProperties"]
+            assert set(ap) <= CDX["algorithmProperties"] and ap["primitive"] in CDX["primitive"]
+            assert ap.get("mode", "cbc") in CDX["mode"] and set(ap["cryptoFunctions"]) <= CDX["cryptoFunctions"]
+            assert ap["executionEnvironment"] in CDX["executionEnvironment"]
+            assert ap["implementationPlatform"] in CDX["implementationPlatform"]
+            assert isinstance(ap.get("classicalSecurityLevel", 0), int) and ap.get("classicalSecurityLevel", 0) >= 0
+            assert 0 <= ap.get("nistQuantumSecurityLevel", 0) <= 6
+        if "protocolProperties" in cp:
+            pp = cp["protocolProperties"]
+            assert set(pp) <= CDX["protocolProperties"] and pp["type"] in CDX["protocolType"]
+            for cs in pp.get("cipherSuites", []):
+                assert set(cs) <= CDX["cipherSuite"] and set(cs["algorithms"]) <= refs
+            assert set(pp.get("cryptoRefArray", [])) <= refs
+        if "certificateProperties" in cp:
+            cert = cp["certificateProperties"]
+            assert set(cert) <= CDX["certificateProperties"]
+            assert {cert["signatureAlgorithmRef"], cert["subjectPublicKeyRef"]} <= refs
+            for k in ("notValidBefore", "notValidAfter"):
+                dt.datetime.fromisoformat(cert[k])
+    for s in bom["services"]:
+        assert set(s) <= {"bom-ref", "name", "endpoints"} and s["name"]
+    for d in bom["dependencies"]:
+        assert set(d) <= CDX["dependency"] and d["ref"] in refs and set(d["dependsOn"]) <= refs
+        assert len(d["dependsOn"]) == len(set(d["dependsOn"]))   # uniqueItems
+    json.dumps(bom)
+
+
+@pytest.mark.parametrize("name,algs", [
+    ("ECDHE-ECDSA-AES128-GCM-SHA256", ["ECDHE", "ECDSA", "AES-128-GCM", "SHA-256"]),
+    ("ECDHE-RSA-CHACHA20-POLY1305", ["ECDHE", "RSA", "ChaCha20-Poly1305", "SHA-256"]),
+    ("DHE-RSA-AES256-SHA256", ["DHE", "RSA", "AES-256-CBC", "HMAC-SHA256"]),
+    ("AES128-SHA", ["RSA key transport", "AES-128-CBC", "HMAC-SHA1"]),
+    ("DES-CBC3-SHA", ["RSA key transport", "3DES-CBC", "HMAC-SHA1"]),
+    ("RC4-MD5", ["RSA key transport", "RC4", "HMAC-MD5"]),
+    ("AES256-GCM-SHA384", ["RSA key transport", "AES-256-GCM", "SHA-384"]),
+    ("TLS_AES_256_GCM_SHA384", ["AES-256-GCM", "SHA-384"]),
+    ("TLS_CHACHA20_POLY1305_SHA256", ["ChaCha20-Poly1305", "SHA-256"]),
+])
+def test_suite_algorithms(name, algs):
+    assert ca.suite_algorithms(name) == algs
+
+
+def site_result_with_facts():
+    r = ca.TargetResult("site", "example.test:443")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 30), now=NOW)
+    r.facts.update(tls_versions=["TLSv1.2", "TLSv1.3"],
+                   tls12_ciphers=["ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES128-SHA", "DES-CBC3-SHA"],
+                   tls13_suites=["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"],
+                   groups=["x25519", "secp256r1", "X25519MLKEM768"])
+    r.add("tls.TLSv1.2", ca.PASS, "")
+    r.add("tls.SSLv3", ca.FAIL, "")
+    return r
+
+
+def test_cbom_structure_and_content():
+    bom = ca.build_cbom([site_result_with_facts(), ca.TargetResult("apk", "x.apk")])
+    validate_cbom(bom)
+    comps = {c["bom-ref"]: c for c in bom["components"]}
+    t = "example.test:443"
+    assert {f"{t}/protocol/TLSv1.2", f"{t}/protocol/TLSv1.3", f"{t}/protocol/SSLv3"} <= set(comps)
+    status = lambda ref: comps[ref]["properties"][0]["value"]
+    assert status(f"{t}/protocol/SSLv3") == ca.FAIL
+    assert status(f"{t}/algorithm/3DES-CBC") == ca.FAIL and status(f"{t}/algorithm/AES-128-GCM") == ca.PASS
+    # an algorithm's status is its own, not the worst suite it appears in (HMAC-SHA1 is also in the 3DES suite)
+    assert status(f"{t}/algorithm/HMAC-SHA1") == ca.PASS and status(f"{t}/algorithm/AES-128-CBC") == ca.WARN
+    assert status(f"{t}/algorithm/RSA key transport") == ca.WARN
+    pq = comps[f"{t}/algorithm/X25519MLKEM768"]["cryptoProperties"]["algorithmProperties"]
+    assert pq["primitive"] == "kem" and pq["nistQuantumSecurityLevel"] == 3
+    assert comps[f"{t}/algorithm/x25519"]["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"] == 0
+    tls12 = comps[f"{t}/protocol/TLSv1.2"]["cryptoProperties"]["protocolProperties"]
+    assert tls12["version"] == "1.2" and tls12["cipherSuites"][0]["identifiers"] == ["0xC0", "0x2B"]
+    tls13 = comps[f"{t}/protocol/TLSv1.3"]["cryptoProperties"]["protocolProperties"]
+    assert f"{t}/algorithm/X25519MLKEM768" in tls13["cryptoRefArray"]
+    cert = next(c for c in bom["components"] if c["cryptoProperties"]["assetType"] == "certificate")
+    cp = cert["cryptoProperties"]["certificateProperties"]
+    assert cp["signatureAlgorithmRef"] == f"{t}/algorithm/ecdsa-with-SHA256"
+    assert cp["subjectPublicKeyRef"] == f"{t}/algorithm/ECDSA-secp256r1"
+    svc = next(d for d in bom["dependencies"] if d["ref"] == f"{t}/service")
+    assert cert["bom-ref"] in svc["dependsOn"] and f"{t}/protocol/TLSv1.3" in svc["dependsOn"]
+    assert bom["services"] == [{"bom-ref": f"{t}/service", "name": t, "endpoints": [f"https://{t}"]}]
+
+
+def test_cbom_empty_and_cli(strong_server, tmp_path):
+    validate_cbom(ca.build_cbom([]))
+    out = tmp_path / "cbom.json"
+    ca.main(["--site", f"{HOST}:{strong_server.port}", "--insecure", "--http-port", "0", "--cbom", str(out),
+             "--no-color"])
+    bom = json.loads(out.read_text(encoding="utf-8"))
+    validate_cbom(bom)
+    names = {c["name"] for c in bom["components"]}
+    assert {"TLSv1.2", "TLSv1.3", "AES-128-GCM", "ECDHE", "x25519"} <= names
