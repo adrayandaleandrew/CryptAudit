@@ -51,6 +51,8 @@ ipa  builds/MyApp.ipa
 | `--insecure` | Report certificate verification failure as INFO instead of FAIL (dev / self-signed). |
 | `--http-port N` | Plain-HTTP port for the HTTPS redirect check (default `80`, `0` skips). |
 | `--openssl BIN` | OpenSSL 3.5+ binary for the hybrid ML-KEM check. |
+| `--profile NAME` | Grading baseline for site checks: `baseline` (default), `mozilla-intermediate`, `mozilla-modern`, `nist`. See [Profiles](#profiles). |
+| `--as-of YYYY-MM-DD` | Evaluate certificate dates and dated rules at this date, e.g. to preview NIST IR 8547 deadlines. |
 | `--json FILE` / `--html FILE` | Also write a JSON / HTML report. |
 | `--fail-on {fail,warn,none}` | Exit-code threshold (default `fail`). |
 | `--no-color` | Disable colored output (colors are also off when not on a TTY). |
@@ -58,9 +60,24 @@ ipa  builds/MyApp.ipa
 
 ### Statuses and exit code
 
-Each finding is **FAIL**, **WARN**, **INFO**, **PASS** or **SKIP**. The console shows FAIL, WARN and INFO findings with a `fix:` hint. Add `-v` to also see PASS and SKIP.
+Each finding is **FAIL**, **WARN**, **INFO**, **INCONCLUSIVE**, **PASS** or **SKIP**. **INCONCLUSIVE** means the check ran but could not reach a verdict (for example the HTTPS request failed); it never fails a run. **SKIP** means the check was not attempted (for example no OpenSSL 3.5). The console shows FAIL, WARN, INFO and INCONCLUSIVE findings with a `fix:` hint and their standards references (`refs:` CWE, ASVS 5.0, WSTG, PCI DSS, NIST IR 8547, MASVS). Add `-v` to also see PASS and SKIP.
+
+Secrets found by the mobile scan (for example AWS key IDs) are never written in full: reports show a masked prefix/suffix and a SHA-256 fingerprint.
 
 The exit code is `1` if any finding is at or above the `--fail-on` level, and `0` otherwise. You can use this to fail a CI job. For example, `--fail-on warn` fails the job on warnings too.
+
+### Profiles
+
+Profiles live in `profiles/profiles.json` as data. Each sets thresholds and can add date-based rules.
+
+| Profile | What changes |
+|---|---|
+| `baseline` | Built-in thresholds: TLS 1.2 and 1.3, RSA >= 2048, HSTS >= 180 days, missing hybrid PQ is INFO. |
+| `mozilla-intermediate` | Mozilla Server Side TLS v6.0 (vendored `profiles/mozilla_guidelines_v6.json`): TLS 1.2 cipher allowlist, HSTS >= 2 years, certificate lifetime <= 366 days, missing hybrid PQ is WARN. |
+| `mozilla-modern` | As above but TLS 1.3 only, ECDSA certificates, lifetime <= 90 days. |
+| `nist` | NIST IR 8547: classical signatures and key exchange are WARN from 2031-01-01 and FAIL from 2036-01-01. Combine with `--as-of` to preview. |
+
+With a non-default profile or `--as-of`, each site result starts with an INFO line naming the profile. `--as-of` moves certificate dates and rule dates only; handshakes are always live.
 
 ## What it checks
 

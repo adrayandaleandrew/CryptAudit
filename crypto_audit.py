@@ -16,6 +16,7 @@ import hashlib
 import html
 import http.client
 import json
+import operator
 import os
 import plistlib
 import re
@@ -119,6 +120,145 @@ class TargetResult:
         return max((f.status for f in self.findings), key=SEVERITY_ORDER.get, default=PASS)
 
 
+# --------------------------------------------------------------------------
+# Profiles (X1): grading baselines and date-based rules, stored as data
+# --------------------------------------------------------------------------
+PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles")
+_OPS = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge, "eq": operator.eq}
+
+
+@dataclass(frozen=True)
+class Rule:
+    """A date-bounded grading rule. Checks report facts; matching rules add a finding."""
+    id: str
+    check: str
+    status: str
+    detail: str
+    match: dict = field(default_factory=dict)
+    fix: str = ""
+    effective_from: dt.date | None = None
+    effective_until: dt.date | None = None  # exclusive
+    refs: tuple[str, ...] = ()
+
+    def active(self, day: dt.date) -> bool:
+        return ((self.effective_from is None or self.effective_from <= day)
+                and (self.effective_until is None or day < self.effective_until))
+
+    def matches(self, facts: dict) -> bool:
+        for key, want in self.match.items():
+            if key not in facts:
+                return False
+            v = facts[key]
+            if isinstance(want, dict):
+                if not all(_OPS[op](v, x) for op, x in want.items()):
+                    return False
+            elif isinstance(want, list):
+                if v not in want:
+                    return False
+            elif v != want:
+                return False
+        return True
+
+
+@dataclass
+class Profile:
+    """Thresholds the checks grade against. Defaults are the 'baseline' profile."""
+    name: str = "baseline"
+    description: str = ""
+    tls_versions: tuple[str, ...] = ("TLSv1.2", "TLSv1.3")
+    tls12_ciphers: frozenset[str] | None = None  # OpenSSL names; None = no allowlist
+    cert_types: tuple[str, ...] | None = None  # e.g. ("ecdsa", "rsa"); None = any
+    rsa_min_bits: int = 2048
+    hsts_min_age: int = 15552000
+    max_cert_lifetime_days: int | None = None
+    pq_missing: str = INFO
+    rules: tuple[Rule, ...] = ()
+    as_of: dt.datetime | None = None
+
+    @property
+    def now(self) -> dt.datetime:
+        return self.as_of or dt.datetime.now(dt.timezone.utc)
+
+    def apply_rules(self, res, check: str, **facts):
+        day = self.now.date()
+        for r in self.rules:
+            if r.check == check and r.active(day) and r.matches(facts):
+                res.add(f"{check}.{r.id}", r.status, r.detail, r.fix, refs=r.refs)
+
+
+def _date(s):
+    return dt.date.fromisoformat(s) if s else None
+
+
+def _rule(d: dict) -> Rule:
+    if d["status"] not in (PASS, INFO, WARN, FAIL):
+        raise ValueError(f"rule {d['id']}: bad status {d['status']!r}")
+    bad_ops = {op for v in d.get("match", {}).values() if isinstance(v, dict) for op in v} - set(_OPS)
+    if bad_ops:
+        raise ValueError(f"rule {d['id']}: unknown match operator(s) {sorted(bad_ops)}")
+    return Rule(d["id"], d["check"], d["status"], d["detail"], d.get("match", {}), d.get("fix", ""),
+                _date(d.get("effective_from")), _date(d.get("effective_until")), tuple(d.get("refs", ())))
+
+
+def _read_json(name, profile_dir):
+    with open(os.path.join(profile_dir, name), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def available_profiles(profile_dir=PROFILE_DIR) -> list[str]:
+    try:
+        return sorted(k for k in _read_json("profiles.json", profile_dir) if not k.startswith("_"))
+    except FileNotFoundError:  # script copied without its profiles/ folder
+        return [BASELINE.name]
+
+
+def load_profile(name="baseline", as_of: dt.date | None = None, profile_dir=PROFILE_DIR) -> Profile:
+    try:
+        specs = _read_json("profiles.json", profile_dir)
+    except FileNotFoundError:
+        if name != BASELINE.name:
+            raise ValueError(f"profile {name!r} needs {os.path.join(profile_dir, 'profiles.json')}") from None
+        specs = {BASELINE.name: {}}
+    if name.startswith("_") or name not in specs:
+        raise ValueError(f"unknown profile {name!r}; choose from {', '.join(available_profiles(profile_dir))}")
+    chain, cur = [], name
+    while cur:
+        if cur in chain:
+            raise ValueError(f"profile inheritance loop at {cur!r}")
+        chain.append(cur)
+        cur = specs[cur].get("extends")
+    merged: dict = {}
+    rules: list[Rule] = []
+    for n in reversed(chain):  # parent first, child overrides
+        spec = dict(specs[n])
+        rules += [_rule(r) for r in spec.pop("rules", [])]
+        spec.pop("extends", None)
+        merged.update(spec)
+    kw: dict = {"name": name, "description": merged.pop("description", ""), "rules": tuple(rules)}
+    moz = merged.pop("mozilla", None)
+    if moz:
+        cfg = _read_json("mozilla_guidelines_v6.json", profile_dir)["configurations"][moz]
+        kw.update(tls_versions=tuple(cfg["tls_versions"]),
+                  tls12_ciphers=frozenset(cfg["ciphers"]["openssl"]),
+                  cert_types=tuple(cfg["certificate_types"]),
+                  hsts_min_age=cfg["hsts_min_age"],
+                  max_cert_lifetime_days=cfg["maximum_certificate_lifespan"])
+        if cfg.get("rsa_key_size"):  # null in "modern" (ECDSA only): keep the parent's floor
+            kw["rsa_min_bits"] = cfg["rsa_key_size"]
+    for k in ("tls_versions", "cert_types"):
+        if isinstance(merged.get(k), list):
+            merged[k] = tuple(merged[k])
+    if isinstance(merged.get("tls12_ciphers"), list):
+        merged["tls12_ciphers"] = frozenset(merged["tls12_ciphers"])
+    kw.update(merged)
+    if as_of is not None:
+        kw["as_of"] = dt.datetime(as_of.year, as_of.month, as_of.day, tzinfo=dt.timezone.utc)
+    return Profile(**kw)
+
+
+BASELINE = Profile()
+
+
 def redact(secret: str | bytes, keep: int = 4) -> str:
     """Safe-to-share form of a secret: masked prefix/suffix + SHA-256 fingerprint.
 
@@ -188,7 +328,7 @@ def _client_ciphers_tls12() -> list[str]:
     return sorted({c["name"] for c in ctx.get_ciphers() if c["protocol"] != "TLSv1.3"})
 
 
-def check_certificate(res, host, port, cafile, insecure):
+def check_certificate(res, host, port, cafile, insecure, profile=None):
     try:
         _handshake(host, port, _probe_ctx(cafile, verify=True))
         res.add("cert.verify", PASS, "Certificate chain and hostname verified")
@@ -206,11 +346,12 @@ def check_certificate(res, host, port, cafile, insecure):
         res.add("cert.fetch", FAIL, f"Could not fetch certificate: {e}")
         return
     cert = x509.load_der_x509_certificate(der)
-    analyze_cert(res, cert)
+    analyze_cert(res, cert, profile=profile)
 
 
-def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None):
-    now = now or dt.datetime.now(dt.timezone.utc)
+def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None, profile: Profile | None = None):
+    p = profile or BASELINE
+    now = now or p.now
     not_after = cert.not_valid_after_utc
     days = (not_after - now).days
     if days < 0:
@@ -223,22 +364,35 @@ def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None):
         res.add("cert.expiry", PASS, f"Valid for {days} more days")
     if cert.not_valid_before_utc > now:
         res.add("cert.notbefore", FAIL, "Certificate is not yet valid", "Check issuance date / clock.")
+    if p.max_cert_lifetime_days is not None:
+        life = (not_after - cert.not_valid_before_utc).days
+        if life > p.max_cert_lifetime_days:
+            res.add("cert.lifetime", WARN, f"Certificate lifetime {life} days exceeds {p.max_cert_lifetime_days} "
+                    f"(profile {p.name})", "Issue shorter-lived certificates and automate renewal (ACME).")
 
     key = cert.public_key()
+    alg, bits = "other", 0
     if isinstance(key, rsa.RSAPublicKey):
-        bits = key.key_size
-        st = FAIL if bits < 2048 else PASS
-        res.add("cert.key", st, f"RSA {bits}-bit", "Use RSA >= 2048 (3072 preferred) or ECDSA P-256." if st != PASS else "")
+        alg, bits = "rsa", key.key_size
+        st = FAIL if bits < p.rsa_min_bits else PASS
+        res.add("cert.key", st, f"RSA {bits}-bit",
+                f"Use RSA >= {max(p.rsa_min_bits, 2048)} (3072 preferred) or ECDSA P-256." if st != PASS else "")
     elif isinstance(key, ec.EllipticCurvePublicKey):
-        bits = key.curve.key_size
+        alg, bits = "ecdsa", key.curve.key_size
         st = FAIL if bits < 256 else PASS
         res.add("cert.key", st, f"ECDSA {key.curve.name}", "Use P-256 or stronger." if st != PASS else "")
     elif isinstance(key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+        alg, bits = "eddsa", 256 if isinstance(key, ed25519.Ed25519PublicKey) else 456
         res.add("cert.key", PASS, type(key).__name__.replace("PublicKey", ""))
     elif isinstance(key, dsa.DSAPublicKey):
+        alg, bits = "dsa", key.key_size
         res.add("cert.key", FAIL, f"DSA {key.key_size}-bit", "Replace DSA with ECDSA or RSA.")
     else:
         res.add("cert.key", INFO, f"Key type {type(key).__name__}")
+    if p.cert_types is not None and alg not in p.cert_types:
+        res.add("cert.type", WARN, f"{alg.upper()} certificate; profile {p.name} expects {'/'.join(p.cert_types)}",
+                f"Issue a {' or '.join(t.upper() for t in p.cert_types)} certificate.")
+    p.apply_rules(res, "cert.key", alg=alg, bits=bits)
 
     try:
         h = cert.signature_hash_algorithm
@@ -251,7 +405,8 @@ def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None):
         res.add("cert.sighash", PASS, f"Signature hash: {name}")
 
 
-def check_protocols(res, host, port):
+def check_protocols(res, host, port, profile=None):
+    p = profile or BASELINE
     supported = []
     for name, ver, bad in TLS_VERSIONS:
         ctx = _legacy_ctx()
@@ -271,6 +426,9 @@ def check_protocols(res, host, port):
             if bad:
                 res.add(f"tls.{name}", bad, f"{name} accepted",
                         "Disable TLS 1.0/1.1; allow only TLS 1.2 and 1.3.")
+            elif name not in p.tls_versions:
+                res.add(f"tls.{name}", WARN, f"{name} accepted; profile {p.name} allows only {', '.join(p.tls_versions)}",
+                        f"Disable {name}, or grade against a profile that allows it.")
             else:
                 res.add(f"tls.{name}", PASS, f"{name} supported")
         elif name == "TLSv1.3":
@@ -293,7 +451,8 @@ def classify_cipher(name: str) -> tuple[str, str]:
     return PASS, "strong"
 
 
-def check_ciphers(res, host, port, supported):
+def check_ciphers(res, host, port, supported, profile=None):
+    p = profile or BASELINE
     versions = [v for v in ("TLSv1.2", "TLSv1.1", "TLSv1.0") if v in supported]
     if not versions:
         res.add("cipher.enum", SKIP, "No TLS <=1.2 protocol accepted; nothing to enumerate")
@@ -321,6 +480,11 @@ def check_ciphers(res, host, port, supported):
     for (st, why), names in sorted(groups.items(), key=lambda kv: -SEVERITY_ORDER[kv[0][0]]):
         fix = "" if st == PASS else "Restrict to ECDHE with AES-GCM or ChaCha20-Poly1305."
         res.add(f"cipher.{ids[why]}", st, f"{len(names)} accepted, {why}: {', '.join(names)}", fix)
+    if p.tls12_ciphers is not None:
+        extra = sorted(c for c in accepted if c not in p.tls12_ciphers and classify_cipher(c)[0] == PASS)
+        if extra:
+            res.add("cipher.profile", WARN, f"{len(extra)} strong cipher(s) outside profile {p.name}: {', '.join(extra)}",
+                    "Restrict TLS 1.2 ciphers to: " + (", ".join(sorted(p.tls12_ciphers)) or "none (TLS 1.3 only)"))
 
 
 def openssl_supports_mlkem(binary="openssl") -> bool:
@@ -334,7 +498,8 @@ def openssl_supports_mlkem(binary="openssl") -> bool:
     return "ML-KEM" in out.upper() or "MLKEM" in out.upper()
 
 
-def check_pq(res, host, port, openssl_bin="openssl"):
+def check_pq(res, host, port, openssl_bin="openssl", profile=None):
+    prof = profile or BASELINE
     if not openssl_supports_mlkem(openssl_bin):
         res.add("pq.hybrid_kex", SKIP, "OpenSSL 3.5+ with ML-KEM not found; hybrid PQ check skipped",
                 "Install OpenSSL 3.5+ or pass --openssl /path/to/openssl.")
@@ -351,10 +516,13 @@ def check_pq(res, host, port, openssl_bin="openssl"):
     m = re.search(r"(?:Negotiated TLS1\.3 group|Server Temp Key|group):\s*([\w-]+)", out, re.I)
     if m and "MLKEM" in m.group(1).upper():
         res.add("pq.hybrid_kex", PASS, f"Hybrid {m.group(1)} key exchange negotiated")
+        prof.apply_rules(res, "pq.hybrid_kex", hybrid=True)
     else:
         got = m.group(1) if m else "handshake failed"
-        res.add("pq.hybrid_kex", INFO, f"Hybrid ML-KEM not negotiated ({got}). Recommended, not a current vulnerability.",
+        res.add("pq.hybrid_kex", prof.pq_missing,
+                f"Hybrid ML-KEM not negotiated ({got}). Recommended, not a current vulnerability.",
                 "Enable X25519MLKEM768 (OpenSSL 3.5+, BoringSSL, recent nginx/Caddy/CDNs) as part of PQ migration.")
+        prof.apply_rules(res, "pq.hybrid_kex", hybrid=False)
 
 
 def _http(host, port, path="/", tls=True, cafile=None, insecure=True):
@@ -395,7 +563,8 @@ def parse_set_cookie(raw: str) -> tuple[str, str, dict[str, str]]:
     return name.strip(), value.strip(), attrs
 
 
-def check_http(res, host, port, http_port, cafile, insecure):
+def check_http(res, host, port, http_port, cafile, insecure, profile=None):
+    p = profile or BASELINE
     try:
         status, headers = _http(host, port, cafile=cafile, insecure=True)
     except Exception as e:
@@ -409,8 +578,9 @@ def check_http(res, host, port, http_port, cafile, insecure):
     else:
         m = re.search(r"max-age=(\d+)", hsts)
         age = int(m.group(1)) if m else 0
-        if age < 15552000:
-            res.add("http.hsts", WARN, f"HSTS max-age too short ({age}s)", "Use max-age >= 15552000 (180 days).")
+        if age < p.hsts_min_age:
+            res.add("http.hsts", WARN, f"HSTS max-age too short ({age}s)",
+                    f"Use max-age >= {p.hsts_min_age} ({p.hsts_min_age // 86400} days).")
         else:
             res.add("http.hsts", PASS, f"HSTS: {hsts}")
 
@@ -453,19 +623,23 @@ def parse_hostport(spec: str, default=443) -> tuple[str, int]:
     return spec, default
 
 
-def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80):
+def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None):
+    p = profile or BASELINE
     host, port = parse_hostport(spec)
     res = TargetResult("site", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+    if p.name != BASELINE.name or p.as_of is not None:
+        res.add("profile", INFO, f"Graded against profile {p.name}"
+                + (f" as of {p.as_of:%Y-%m-%d} (cert dates and dated rules; handshakes are live)" if p.as_of else ""))
     try:
         socket.create_connection((host, port), timeout=TIMEOUT).close()
     except OSError as e:
         res.add("connect", FAIL, f"Cannot connect: {e}")
         return res
-    check_certificate(res, host, port, cafile, insecure)
-    supported = check_protocols(res, host, port)
-    check_ciphers(res, host, port, supported)
-    check_pq(res, host, port, openssl_bin)
-    check_http(res, host, port, http_port, cafile, insecure)
+    check_certificate(res, host, port, cafile, insecure, profile=p)
+    supported = check_protocols(res, host, port, profile=p)
+    check_ciphers(res, host, port, supported, profile=p)
+    check_pq(res, host, port, openssl_bin, profile=p)
+    check_http(res, host, port, http_port, cafile, insecure, profile=p)
     return res
 
 
@@ -776,6 +950,10 @@ def main(argv=None):
     ap.add_argument("--openssl", default="openssl", help="OpenSSL 3.5+ binary for the ML-KEM check")
     ap.add_argument("--json", help="write JSON report")
     ap.add_argument("--html", help="write HTML report")
+    ap.add_argument("--profile", default="baseline", choices=available_profiles(),
+                    help="grading baseline for site checks (default: baseline)")
+    ap.add_argument("--as-of", metavar="YYYY-MM-DD",
+                    help="evaluate certificate dates and dated rules (e.g. NIST IR 8547) at this date")
     ap.add_argument("--fail-on", choices=["fail", "warn", "none"], default="fail")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true", help="also show PASS/SKIP")
@@ -786,11 +964,16 @@ def main(argv=None):
         targets += parse_targets(a.targets)
     if not targets:
         ap.error("no targets given")
+    try:
+        as_of = dt.date.fromisoformat(a.as_of) if a.as_of else None
+    except ValueError:
+        ap.error(f"--as-of: expected YYYY-MM-DD, got {a.as_of!r}")
+    profile = load_profile(a.profile, as_of)
 
     results = []
     for kind, t in targets:
         if kind == "site":
-            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port))
+            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile))
         elif kind == "apk":
             results.append(audit_apk(t))
         else:
