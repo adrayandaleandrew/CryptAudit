@@ -52,8 +52,57 @@ class Finding:
     status: str
     detail: str
     fix: str = ""
-    refs: list[str] = field(default_factory=list)  # e.g. "CWE-614", "ASVS 3.4.1", "MASVS-NETWORK-1"
+    refs: list[str] = field(default_factory=list)  # e.g. "CWE-614", "ASVS 5.0 12.1.1", "MASVS-NETWORK-1"
     mode: str = PASSIVE  # how the evidence was gathered: passive | light-active | intrusive
+
+    def __post_init__(self):
+        # Explicit refs first, then the standard ones for this check id.
+        self.refs = list(dict.fromkeys([*self.refs, *refs_for(self.check)]))
+
+
+# Standards references per check id (X2). Keys match a check id exactly or as a
+# dotted prefix; the longest match wins, so "code.ecb" beats "code".
+# Operational results (connect, http.fetch, *.open, code.scan) carry none.
+# MASVS v2 control IDs are from background knowledge; see ROADMAP "unverified".
+_TLS = ["WSTG-CRYP-01", "PCI DSS 4.2.1"]
+REFS: dict[str, list[str]] = {
+    "tls":            ["CWE-327", "ASVS 5.0 12.1.1", *_TLS],
+    "cipher":         ["CWE-327", "ASVS 5.0 12.1.2", *_TLS],
+    "cert.verify":    _TLS,
+    "cert.expiry":    _TLS,
+    "cert.notbefore": _TLS,
+    "cert.key":       ["CWE-326", *_TLS, "NIST IR 8547"],
+    "cert.sighash":   ["CWE-328", *_TLS],
+    "pq.hybrid_kex":  ["NIST IR 8547"],
+    "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
+    "http.redirect":  ["CWE-319", "WSTG-CRYP-03"],
+    "cookie":         ["WSTG-SESS-02"],
+    "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1"],
+    "apk.nsc":        ["MASVS-NETWORK-2"],
+    "apk.debuggable": ["CWE-489"],
+    "apk.allowBackup": ["MASVS-STORAGE-2"],
+    "ios.ats":        ["CWE-319", "MASVS-NETWORK-1"],
+    "code.http_url":  ["CWE-319", "MASVS-NETWORK-1"],
+    "code.ecb":       ["CWE-327", "MASVS-CRYPTO-1"],
+    "code.aes_default": ["CWE-327", "MASVS-CRYPTO-1"],
+    "code.des":       ["CWE-327", "MASVS-CRYPTO-1"],
+    "code.rc4":       ["CWE-327", "MASVS-CRYPTO-1"],
+    "code.md5":       ["CWE-328", "MASVS-CRYPTO-1"],
+    "code.sha1":      ["CWE-328", "MASVS-CRYPTO-1"],
+    "code.trust_all": ["CWE-295", "MASVS-NETWORK-1"],
+    "code.no_hostname": ["CWE-297", "MASVS-NETWORK-1"],
+    "code.private_key": ["CWE-321", "MASVS-CRYPTO-2"],
+    "code.aws_key":   ["CWE-798"],
+}
+
+
+def refs_for(check: str) -> list[str]:
+    parts = check.split(".")
+    for i in range(len(parts), 0, -1):
+        hit = REFS.get(".".join(parts[:i]))
+        if hit is not None:
+            return list(hit)
+    return []
 
 
 @dataclass

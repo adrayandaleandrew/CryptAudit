@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import ssl
@@ -952,8 +953,8 @@ def test_cookie_findings_carry_cwe_refs(monkeypatch):
     r = ca.TargetResult("site", "x")
     ca.check_http(r, "h", 443, 0, None, False)
     by = {f.check: f for f in r.findings}
-    assert by["cookie.nosec"].refs == ["CWE-614"]
-    assert by["cookie.nohttp"].refs == ["CWE-1004"]
+    assert by["cookie.nosec"].refs == ["CWE-614", "WSTG-SESS-02"]
+    assert by["cookie.nohttp"].refs == ["CWE-1004", "WSTG-SESS-02"]
     assert by["cookie.weird"].status == ca.PASS
 
 
@@ -1050,3 +1051,50 @@ def test_ipa_corrupt_plist_is_inconclusive_not_a_crash(tmp_path):
         z.writestr("Payload/Demo.app/Demo", b"")
     s = statuses(ca.audit_ipa(str(p)))
     assert s["ipa.plist"] == ca.INCONCLUSIVE and "code.scan" in s
+
+
+# ---------------- X2: standards refs on every finding ----------------
+@pytest.mark.parametrize("check,must_have", [
+    ("tls.TLSv1.0", "ASVS 5.0 12.1.1"),
+    ("cipher.cbc", "ASVS 5.0 12.1.2"),
+    ("cert.key", "NIST IR 8547"),
+    ("cert.sighash", "CWE-328"),
+    ("http.hsts", "WSTG-CONF-07"),
+    ("cookie.my.dotted.name", "WSTG-SESS-02"),
+    ("ios.ats.tls.api.example.com", "MASVS-NETWORK-1"),  # dotted domain in id
+    ("code.private_key", "CWE-321"),
+    ("code.aws_key", "CWE-798"),
+])
+def test_refs_for_longest_prefix(check, must_have):
+    assert must_have in ca.refs_for(check)
+
+
+@pytest.mark.parametrize("check", ["connect", "http.fetch", "apk.open", "ipa.open", "code.scan", "code.scan_limit"])
+def test_operational_results_have_no_refs(check):
+    assert ca.refs_for(check) == []
+
+
+def test_refs_are_well_formed_and_unique():
+    rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
+                    r"|NIST IR 8547|MASVS-[A-Z]+-\d)$")
+    for key, refs in ca.REFS.items():
+        assert refs, key
+        assert len(refs) == len(set(refs)), key
+        for ref in refs:
+            assert rx.match(ref), (key, ref)
+
+
+def test_every_string_rule_has_refs():
+    for rid, *_ in ca.STRING_RULES:
+        assert ca.refs_for(f"code.{rid}"), rid
+
+
+def test_scan_findings_get_refs_without_going_through_add():
+    by = {f.check: f for f in ca.scan_bytes({"classes.dex": RISKY_DEX})}
+    assert "CWE-327" in by["code.ecb"].refs and "MASVS-CRYPTO-1" in by["code.ecb"].refs
+
+
+def test_explicit_refs_merge_first_without_duplicates():
+    f = ca.Finding("cert.key", ca.FAIL, "d", refs=["CWE-326", "X-EXTRA"])
+    assert f.refs[:2] == ["CWE-326", "X-EXTRA"] and f.refs.count("CWE-326") == 1
+    assert "NIST IR 8547" in f.refs

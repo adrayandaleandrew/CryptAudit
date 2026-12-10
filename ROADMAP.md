@@ -14,14 +14,14 @@ implemented **and** has tests, then update the progress table.
 
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
-| 0 | Foundation | none | 3 / 5 |
+| 0 | Foundation | none | 4 / 5 |
 | 1 | Free passive wins | none | 0 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **3 / 79** |
+| **Total** | | | **4 / 79** |
 
 ---
 
@@ -30,7 +30,7 @@ implemented **and** has tests, then update the progress table.
 Makes every later check cheaper and safer to add.
 
 - [ ] **X1** Rules-as-data profile engine: `--profile {mozilla-intermediate, mozilla-modern, nist, pci, cnsa2, ssllabs}` + `--as-of DATE` (date-based rules: cert lifetimes, NIST IR 8547). Vendor Mozilla guidelines JSON v6.0. · Pri High
-- [ ] **X2** Standards refs on every finding (ASVS, MASTG/MASWE, CWE, WSTG, PCI DSS, NIST IR 8547) · Pri High
+- [x] **X2** Standards refs on every finding (ASVS, MASTG/MASWE, CWE, WSTG, PCI DSS, NIST IR 8547) · Pri High
 - [x] **X4** Secret redaction helper: masked prefix/suffix + SHA-256 fingerprint in all outputs (required before H6/H9/M7) · Pri High
 - [x] **X5** Explicit "inconclusive" results (blocked port 25, crt.sh down, FairPlay binary, obfuscated args) · Pri High
 - [x] **F1** Add `refs` and `mode` fields to `Finding`; shared raw `Set-Cookie` parser (stdlib `SimpleCookie` drops attributes) · Pri High
@@ -145,4 +145,5 @@ From the research report; confirm against primary sources before turning into ru
 - [ ] DNSSEC RSA key-size thresholds, NSEC3 parameters (RFC 9276), PBKDF2 iteration guidance
 - [ ] API names: `SSLSocket.get_unverified_chain`, androguard 4.x, LIEF; hstspreload `preloadable` endpoint
 - [ ] CVE IDs (Ticketbleed, Opossum) and WSTG/CWE mappings
+- [ ] MASVS v2 control IDs used in `REFS` (NETWORK-1/2, CRYPTO-1/2, STORAGE-2); add MASWE IDs once checked
 - [ ] Licenses marked "confirm" in the report's dependency table
