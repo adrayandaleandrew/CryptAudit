@@ -116,6 +116,8 @@ REFS: dict[str, list[str]] = {
     "email.dkim":     ["RFC 6376", "RFC 8301"],
     "email.smtp":     ["CWE-319", "RFC 3207"],
     "email.dane":     ["RFC 7672"],
+    "http.security_txt": ["RFC 9116"],
+    "http.hsts_preload_list": ["WSTG-CONF-07"],
     "dns.https_rr":   ["RFC 9460"],
     "dns.ech":        ["RFC 9848"],
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
@@ -1936,6 +1938,103 @@ def check_oidc(res, host, port, cafile):
         analyze_jwks(res, jwks, uri)
 
 
+# --------------------------------------------------------------------------
+# D13 security.txt (RFC 9116) and D12 HSTS preload list status (opt-in, third-party API)
+# --------------------------------------------------------------------------
+def parse_security_txt(text: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        fields.setdefault(k.strip().lower(), []).append(v.strip())
+    return fields
+
+
+def check_security_txt(res, host, port, cafile, now: dt.datetime):
+    try:
+        status, headers, body = _http(host, port, "/.well-known/security.txt", cafile=cafile, insecure=True)
+    except Exception:
+        return
+    text = body.decode("utf-8", "replace") if body else ""
+    ctype = (headers.get("Content-Type") or "").lower()
+    if status != 200 or "html" in ctype or "contact:" not in text.lower():
+        res.add("http.security_txt", INFO, "No /.well-known/security.txt (RFC 9116): researchers have no published "
+                "way to report vulnerabilities", "Publish one with Contact: and Expires: fields.")
+        return
+    f = parse_security_txt(text)
+    expires = f.get("expires", [])
+    if len(expires) != 1:
+        res.add("http.security_txt", WARN, f"security.txt needs exactly one Expires field (found {len(expires)})",
+                "Add a single Expires: field less than a year ahead.")
+        return
+    try:
+        exp = dt.datetime.fromisoformat(expires[0].replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        res.add("http.security_txt", WARN, f"security.txt Expires is not an RFC 3339 date: {expires[0]}",
+                "Use e.g. Expires: 2027-06-30T23:00:00.000Z")
+        return
+    if exp < now:
+        res.add("http.security_txt", WARN, f"security.txt expired on {exp:%Y-%m-%d}: treat its contacts as stale",
+                "Review the contacts and set a new Expires date.")
+    elif exp - now > dt.timedelta(days=366):
+        res.add("http.security_txt", INFO, f"security.txt Expires {exp:%Y-%m-%d} is more than a year ahead "
+                "(RFC 9116: SHOULD be less than a year)", "Use a shorter Expires and review it yearly.")
+    else:
+        res.add("http.security_txt", PASS, f"security.txt: Contact {', '.join(f['contact'][:3])}; "
+                f"expires {exp:%Y-%m-%d}")
+
+
+HSTS_PRELOAD_API = "https://hstspreload.org/api/v2/status?domain="
+
+
+def hstspreload_status(domain: str) -> dict:
+    """Query hstspreload.org (undocumented v2 API; fields seen: name, status, bulk, preloadedDomain)."""
+    import urllib.request
+    req = urllib.request.Request(HSTS_PRELOAD_API + urllib.parse.quote(domain),
+                                 headers={"User-Agent": f"crypto-audit/{TOOL_VERSION}"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as r:
+        return json.loads(r.read(65536))
+
+
+def check_hsts_preload_list(res, host: str, hsts: str | None):
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    try:
+        st = hstspreload_status(host)
+        status = str(st.get("status", "unknown"))
+    except Exception as e:
+        res.add("http.hsts_preload_list", INCONCLUSIVE, f"hstspreload.org status lookup failed: {e}")
+        return
+    via = st.get("preloadedDomain") or ""
+    d = _hsts_directives(hsts or "")
+    try:
+        age = int(d.get("max-age", "0"))
+    except ValueError:
+        age = 0
+    if status == "preloaded":
+        where = f" (via {via})" if via and via != host else ""
+        res.add("http.hsts_preload_list", PASS, f"{host} is on the HSTS preload list{where}")
+        if not via or via == host:
+            missing = [x for x, ok in (("preload", "preload" in d), ("includeSubDomains", "includesubdomains" in d),
+                                       ("max-age >= 31536000", age >= 31536000)) if not ok]
+            if missing:
+                res.add("http.hsts_preload_list.header", WARN, f"Preloaded, but the header now lacks "
+                        f"{', '.join(missing)}: the domain may be dropped from the list at the next scan",
+                        "Keep 'max-age=63072000; includeSubDomains; preload'.")
+    elif status == "pending":
+        res.add("http.hsts_preload_list", INFO, f"{host} is submitted and pending inclusion in the preload list")
+    else:
+        res.add("http.hsts_preload_list", INFO, f"{host} is not on the HSTS preload list (status {status})"
+                + (": the header asks for preload, submit it at hstspreload.org" if "preload" in d else ""))
+
+
 def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     p = profile or BASELINE
     try:
@@ -1947,6 +2046,7 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     hsts = headers.get("Strict-Transport-Security")
     m = re.search(r"max-age=\"?(\d+)", hsts or "")
     res.facts["hsts_age"] = int(m.group(1)) if m else 0
+    res.facts["hsts"] = hsts or ""
     if not hsts:
         res.add("http.hsts", WARN, "No Strict-Transport-Security header",
                 "Add 'Strict-Transport-Security: max-age=31536000; includeSubDomains'.")
@@ -1978,6 +2078,7 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     page_urls = parse_page(body).urls if body and _is_html(headers) else []
     check_jwts(res, headers, body, page_urls, p.now)
     check_oidc(res, host, port, cafile)
+    check_security_txt(res, host, port, cafile, p.now)
 
     if http_port == 0:
         return
@@ -2007,7 +2108,8 @@ def parse_hostport(spec: str, default=443) -> tuple[str, int]:
     return spec, default
 
 
-def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None):
+def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None,
+               hsts_api=False):
     p = profile or BASELINE
     host, port = parse_hostport(spec)
     res = TargetResult("site", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
@@ -2033,6 +2135,8 @@ def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_po
     groups = check_groups(res, host, port)
     check_pq(res, host, port, openssl_bin, profile=p, groups=groups)
     check_http(res, host, port, http_port, cafile, insecure, profile=p)
+    if hsts_api:
+        check_hsts_preload_list(res, host, res.facts.get("hsts"))
     check_compliance(res, p)
     return res
 
@@ -3756,6 +3860,48 @@ def check_mx_tls(res, domain: str, mx: list[str], verify_cafile=None):
                 "by ISPs and clouds", "Re-run from a host with outbound port 25, or use --no-smtp.")
 
 
+def analyze_bimi(res, domain: str):
+    recs, st = txt_records(f"default._bimi.{domain}")
+    recs = [r for r in recs if re.match(r"v=BIMI1\s*(;|$)", r, re.I)]
+    if not recs:
+        return  # BIMI is optional branding; absence is not reported
+    t = _tags(recs[0])
+    logo, ev = t.get("l", ""), t.get("a", "")
+    bad = [f"{k}={v}" for k, v in (("l", logo), ("a", ev)) if v and not v.lower().startswith("https://")]
+    if bad:
+        res.add("email.bimi", WARN, f"BIMI URIs must use https: {', '.join(bad)}", "Serve the logo and VMC over HTTPS.")
+        return
+    if not ev:
+        res.add("email.bimi", INFO, f"BIMI logo {logo or '(none)'} without a Verified Mark Certificate (a=): most "
+                "mailbox providers will not show it")
+        return
+    u = urllib.parse.urlsplit(ev)
+    h = (u.hostname or "").lower()
+    if not (h == domain or h.endswith("." + domain)):
+        res.add("email.bimi", INFO, f"BIMI VMC at {ev} is on another host; not fetched (only the domain is contacted)")
+        return
+    try:
+        status, _, body = _http(h, u.port or 443, u.path + (f"?{u.query}" if u.query else ""), insecure=False)
+        certs = x509.load_pem_x509_certificates(body) if status == 200 else []
+    except ssl.SSLCertVerificationError as e:
+        res.add("email.bimi", WARN, f"BIMI VMC host {h} has an invalid certificate ({e.verify_message})")
+        return
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+        res.add("email.bimi", WARN, f"BIMI VMC at {ev} could not be read as PEM certificates ({e})",
+                "Serve the VMC chain as PEM at the a= URL.")
+        return
+    if not certs:
+        res.add("email.bimi", WARN, f"BIMI VMC at {ev} returned no certificate (HTTP {status})")
+        return
+    leaf, now = certs[0], dt.datetime.now(dt.timezone.utc)
+    if leaf.not_valid_after_utc < now:
+        res.add("email.bimi", FAIL, f"BIMI VMC expired {leaf.not_valid_after_utc:%Y-%m-%d}: the logo is not shown",
+                "Renew the Verified Mark Certificate.")
+    else:
+        res.add("email.bimi", PASS, f"BIMI VMC for {leaf.subject.rfc4514_string()[:80]} valid until "
+                f"{leaf.not_valid_after_utc:%Y-%m-%d} ({len(certs)} certificate(s) served)")
+
+
 def audit_email(domain: str, profile=None, dkim_selectors=(), dkim_guess=True, smtp=True) -> TargetResult:
     domain = domain.strip().rstrip(".").lower()
     res = TargetResult("email", domain)
@@ -3786,6 +3932,7 @@ def audit_email(domain: str, profile=None, dkim_selectors=(), dkim_guess=True, s
     if mx:
         analyze_mta_sts(res, domain, mx)
         analyze_tlsrpt(res, domain)
+        analyze_bimi(res, domain)
         if smtp:
             check_mx_tls(res, domain, mx)
         else:
@@ -4040,6 +4187,8 @@ def main(argv=None):
                     help="DKIM selector to check (the s= of a DKIM-Signature); tried before common names")
     ap.add_argument("--no-dkim-guess", action="store_true", help="do not try common DKIM selector names")
     ap.add_argument("--no-smtp", action="store_true", help="skip the MX STARTTLS connections (port 25)")
+    ap.add_argument("--hsts-preload-api", action="store_true",
+                    help="look up each site on hstspreload.org (sends the hostname to that third party)")
     ap.add_argument("--targets", help="file with lines: site host[:port] | apk path | ipa path")
     ap.add_argument("--cafile", help="CA bundle for internal CA")
     ap.add_argument("--insecure", action="store_true", help="treat cert verification failure as INFO (dev self-signed)")
@@ -4072,7 +4221,7 @@ def main(argv=None):
     results = []
     for kind, t in targets:
         if kind == "site":
-            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile))
+            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile, a.hsts_preload_api))
         elif kind == "apk":
             results.append(audit_apk(t, profile))
         elif kind == "dns":

@@ -17,11 +17,11 @@ implemented **and** has tests, then update the progress table.
 | 0 | Foundation | none | 5 / 5 |
 | 1 | Free passive wins | none | 16 / 16 |
 | 2 | Raw TLS engine | none | 12 / 12 |
-| 3 | DNS and email | `dnspython` | 10 / 12 |
+| 3 | DNS and email | `dnspython` | 12 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **43 / 79** |
+| **Total** | | | **45 / 79** |
 
 ---
 
@@ -115,8 +115,10 @@ Makes every later check cheaper and safer to add.
 - [x] **D9** SPF / DMARC policy · passive · Pri Med
   - Minimal dnspython parser (no `checkdmarc`). No organizational-domain fallback for DMARC on subdomains.
 - [x] **D10** HTTPS/SVCB record: ALPN, ECH config · passive · Pri Low
-- [ ] **D12** HSTS preload list status (hstspreload.org API; confirm endpoint) · passive (third-party) · Pri Med
-- [ ] **D13** security.txt, BIMI VMC · passive · Pri Low
+- [x] **D12** HSTS preload list status (hstspreload.org API; confirm endpoint) · passive (third-party) · Pri Med
+  - Opt-in `--hsts-preload-api` (sends the hostname to hstspreload.org). `/api/v2/status` checked 2026-12-10: returns `name`, `status` (`preloaded`, `unknown`, ...), `bulk`, `preloadedDomain`. It is undocumented; `/preloadable` exists but its error-item shape is unconfirmed, so it is not used. The "apex includeSubDomains with HTTP-only subdomains" check is not done (needs subdomain enumeration).
+- [x] **D13** security.txt, BIMI VMC · passive · Pri Low
+  - security.txt runs with `--site`; BIMI with `--email`. The BIMI `a=` URI must be https (draft-brand-indicators-for-message-identification-15 4.3). The VMC is fetched only from the domain or its subdomains. Only expiry is graded: the BIMI EKU OID could not be confirmed from a primary source.
 
 ## Phase 4: Application layer deep
 
@@ -172,7 +174,8 @@ From the research report; confirm against primary sources before turning into ru
 - [ ] Chrome distrust of P-256 CA keys in 2027 (single secondary source: do not encode yet)
 - [ ] eMudhra compromise details (Oct 2026)
 - [ ] DNSSEC RSA key-size thresholds, PBKDF2 iteration guidance (NSEC3/RFC 9276, RFC 9904/9905 and the IANA DNSSEC registries were checked on 2026-12-10)
-- [ ] API names: `SSLSocket.get_unverified_chain`, androguard 4.x, LIEF; hstspreload `preloadable` endpoint
+- [ ] API names: `SSLSocket.get_unverified_chain`, androguard 4.x, LIEF; hstspreload `preloadable` error items (`/status` checked 2026-12-10)
+- [ ] BIMI VMC extended key usage OID (not found in the BIMI draft; in the separate evidence-document spec)
 - [ ] CVE IDs (Ticketbleed, Opossum) and WSTG/CWE mappings
 - [ ] MASTG-TEST IDs used for NSC (0235, 0242, 0243, 0285, 0286)
 - [ ] MASVS v2 control IDs used in `REFS` (NETWORK-1/2, CRYPTO-1/2, STORAGE-2); add MASWE IDs once checked

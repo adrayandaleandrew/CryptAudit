@@ -49,6 +49,7 @@ ipa  builds/MyApp.ipa
 | `--site HOST[:PORT]` | Audit a TLS endpoint (repeatable). IPv6 as `[addr]:port`. |
 | `--dns DOMAIN` | DNS checks for a domain (repeatable; needs dnspython): DNSSEC, CAA, HTTPS record and ECH. Read-only queries through the system resolver. Also `dns domain` lines in `--targets`. |
 | `--email DOMAIN` | Email security checks for a domain (repeatable; needs dnspython). Connects to the domain's own MX hosts on port 25 for EHLO/STARTTLS/QUIT only (never MAIL FROM); `--no-smtp` skips that. `--dkim-selector SEL` adds selectors (tried first); `--no-dkim-guess` turns off the capped list of common selector names (≤ 10 queries/s). Also `email domain` lines in `--targets`. |
+| `--hsts-preload-api` | Also look up each site on hstspreload.org's status API. Off by default because it sends the hostname to that third party; the API is undocumented. |
 | `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). `--apk` also takes `.aab` bundles and split-APK sets (`.apks`, `.xapk`, zipped splits). |
 | `--targets FILE` | Read targets from a file (format above). |
 | `--cafile FILE` | CA bundle for an internal CA. |
@@ -108,6 +109,12 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **Credentials in transit** (landing page and the plain-HTTP response): password forms served over or submitting to HTTP (FAIL), password forms using GET (WARN), secret-looking parameters such as `token`, `password`, `api_key` or `;jsessionid` in links, form actions or `Location` (WARN), `WWW-Authenticate: Basic` over HTTP (FAIL)
 - **JWTs** (decode-only, never verified; tokens are redacted in the report): found in cookies, `Location`, page URLs and the body. `alg: none` (FAIL); `jku`/`x5u`/`jwk` headers, path or SQL characters in `kid`, no `exp`, tokens in URLs, JWE `RSA1_5` or `zip` (WARN); HS* algorithms, lifetime over 24 h, no `aud`, personal data in the payload (INFO)
 - **OIDC:** if `/.well-known/openid-configuration` exists, `none` advertised for ID-token signing (FAIL) or `RSA1_5` for encryption (WARN). The `jwks_uri` is fetched only on the target's own origin: private key members such as `d` or `k` published (FAIL), RSA keys under 2048 bits (FAIL), duplicate `kid`s (WARN)
+- **security.txt** (RFC 9116):
+  - **INFO:** no file (HTML soft-404 pages are treated as missing), or `Expires` more than a year ahead.
+  - **WARN:** `Expires` in the past, missing, duplicated or malformed.
+- **HSTS preload list** (with `--hsts-preload-api` only):
+  - The list status is INFO, or PASS when preloaded.
+  - **WARN:** a preloaded domain whose header no longer meets the requirements, so it may be dropped.
 - **Cipher preconditions:** suites enabling RSA key exchange (ROBOT), static (EC)DH (Raccoon) and 64-bit block ciphers (Sweet32) are named (INFO). These are preconditions, not tests for the attacks
 
 ### DNS (`--dns`)
@@ -155,6 +162,10 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
   - **WARN:** a certificate that doesn't verify.
   - Google, Microsoft, Proofpoint and Mimecast MX hosts are labelled as reflecting the provider.
   - **INCONCLUSIVE** when outbound port 25 is blocked.
+- **BIMI** (only if a `default._bimi` record exists):
+  - **WARN:** logo or certificate URIs that aren't https.
+  - **INFO:** no Verified Mark Certificate.
+  - The certificate is fetched only from the domain's own hosts. An expired certificate is FAIL; a valid one is PASS (the BIMI extended key usage isn't checked yet).
 - **DANE (TLSA `_25._tcp.<mx>`):**
   - **FAIL:** no record matches the presented certificate or chain.
   - **WARN:** PKIX usages 0/1 (RFC 7672).

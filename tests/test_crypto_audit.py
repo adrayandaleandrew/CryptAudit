@@ -3819,3 +3819,95 @@ def test_cli_email(monkeypatch):
                                                                                     smtp=smtp) or ca.TargetResult("email", d))
     ca.main(["--email", DOM, "--dkim-selector", "s1", "--no-dkim-guess", "--no-smtp", "--no-color"])
     assert seen == {"d": DOM, "sels": ["s1"], "guess": False, "smtp": False}
+
+
+# ---------------- D13 security.txt, BIMI; D12 HSTS preload list ----------------
+def sectxt(monkeypatch, spec):
+    _fake_http(monkeypatch, https=(200, ""), paths={"/.well-known/security.txt": spec})
+    r = ca.TargetResult("site", "x")
+    ca.check_security_txt(r, "h", 443, None, NOW)
+    return r
+
+
+def iso(days):
+    return (NOW + dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+@pytest.mark.parametrize("body,ctype,expected", [
+    (f"Contact: mailto:security@example.test\nExpires: {iso(200)}\n", "text/plain", ca.PASS),
+    (f"Contact: mailto:s@example.test\nExpires: {iso(-5)}\n", "text/plain", ca.WARN),
+    (f"Contact: mailto:s@example.test\nExpires: {iso(800)}\n", "text/plain", ca.INFO),
+    ("Contact: mailto:s@example.test\n", "text/plain", ca.WARN),                       # no Expires
+    ("Contact: mailto:s@example.test\nExpires: next year\n", "text/plain", ca.WARN),
+    ("<html>Contact: us</html>", "text/html", ca.INFO),                                 # soft-404 page
+    ("", "text/plain", ca.INFO),
+])
+def test_security_txt(monkeypatch, body, ctype, expected):
+    r = sectxt(monkeypatch, (200, f"Content-Type: {ctype}\n", body))
+    assert statuses(r) == {"http.security_txt": expected}
+
+
+def test_security_txt_missing_and_wired(monkeypatch):
+    assert statuses(sectxt(monkeypatch, (404, ""))) == {"http.security_txt": ca.INFO}
+    _fake_http(monkeypatch, https=(200, ""))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    assert statuses(r)["http.security_txt"] == ca.INFO
+
+
+@pytest.mark.parametrize("api,hsts,expected", [
+    ({"status": "preloaded", "preloadedDomain": "example.test"}, "max-age=63072000; includeSubDomains; preload",
+     {"http.hsts_preload_list": ca.PASS}),
+    ({"status": "preloaded", "preloadedDomain": "example.test"}, "max-age=300",
+     {"http.hsts_preload_list": ca.PASS, "http.hsts_preload_list.header": ca.WARN}),
+    ({"status": "preloaded", "preloadedDomain": "test"}, "", {"http.hsts_preload_list": ca.PASS}),  # via parent
+    ({"status": "unknown", "preloadedDomain": ""}, "max-age=63072000; preload", {"http.hsts_preload_list": ca.INFO}),
+    ({"status": "pending"}, "", {"http.hsts_preload_list": ca.INFO}),
+])
+def test_hsts_preload_list(monkeypatch, api, hsts, expected):
+    monkeypatch.setattr(ca, "hstspreload_status", lambda d: api)
+    r = ca.TargetResult("site", "x")
+    ca.check_hsts_preload_list(r, "example.test", hsts)
+    assert statuses(r) == expected
+
+
+def test_hsts_preload_list_errors_and_ip(monkeypatch):
+    def boom(d):
+        raise OSError("offline")
+    monkeypatch.setattr(ca, "hstspreload_status", boom)
+    r = ca.TargetResult("site", "x")
+    ca.check_hsts_preload_list(r, "example.test", "")
+    assert statuses(r) == {"http.hsts_preload_list": ca.INCONCLUSIVE}
+    r = ca.TargetResult("site", "x")
+    ca.check_hsts_preload_list(r, "192.0.2.1", "")            # IPs are never sent
+    assert r.findings == []
+
+
+def test_hsts_preload_api_is_opt_in(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ca, "audit_site", lambda *a: calls.append(a) or ca.TargetResult("site", "x"))
+    ca.main(["--site", "example.test", "--no-color"])
+    ca.main(["--site", "example.test", "--no-color", "--hsts-preload-api"])
+    assert [c[-1] for c in calls] == [False, True]
+
+
+def bimi(monkeypatch, record, vmc=None):
+    zone = txt(f"default._bimi.{DOM}", record) if record else {}
+    paths = {"/vmc.pem": vmc} if vmc else {}
+    _fake_http(monkeypatch, https=(404, ""), paths=paths)
+    return email_result(monkeypatch, zone, ca.analyze_bimi, DOM)
+
+
+def test_bimi(monkeypatch):
+    k = ec.generate_private_key(ec.SECP256R1())
+    good = make_cert(k, -1, 300).public_bytes(serialization.Encoding.PEM)
+    old = make_cert(k, -400, -10).public_bytes(serialization.Encoding.PEM)
+    rec = f"v=BIMI1; l=https://{DOM}/logo.svg; a=https://bimi.{DOM}/vmc.pem"
+    assert bimi(monkeypatch, None).findings == []
+    assert statuses(bimi(monkeypatch, rec, (200, "", good))) == {"email.bimi": ca.PASS}
+    assert statuses(bimi(monkeypatch, rec, (200, "", old))) == {"email.bimi": ca.FAIL}
+    assert statuses(bimi(monkeypatch, rec, (200, "", "not pem"))) == {"email.bimi": ca.WARN}
+    assert statuses(bimi(monkeypatch, f"v=BIMI1; l=http://{DOM}/l.svg; a=")) == {"email.bimi": ca.WARN}
+    assert statuses(bimi(monkeypatch, f"v=BIMI1; l=https://{DOM}/l.svg; a=")) == {"email.bimi": ca.INFO}
+    r = bimi(monkeypatch, f"v=BIMI1; l=https://{DOM}/l.svg; a=https://vmc.issuer.example/x.pem")
+    assert statuses(r) == {"email.bimi": ca.INFO} and "not fetched" in r.findings[0].detail
