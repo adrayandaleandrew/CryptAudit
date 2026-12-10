@@ -2185,3 +2185,229 @@ def test_container_detection():
     assert ca._android_container({"AndroidManifest.xml", "assets/inner.apk"}) == "apk"  # an APK shipping an APK
     assert ca._android_container({"toc.pb", "splits/base-master.apk"}) == "set"
     assert ca._android_container({"BundleConfig.pb", "base/dex/classes.dex"}) == "aab"
+
+
+# ---------------- T1/T2/T3: lifetime, chain, distrust ----------------
+def _name(cn, o=None, ou=None):
+    attrs = [x509.NameAttribute(NameOID.COMMON_NAME, cn)] if cn else []
+    if ou:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou))
+    if o:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, o))
+    return x509.Name(attrs)
+
+
+def issue(subject, key, issuer_name, issuer_key, nb, na, ca=False, san=False):
+    b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer_name).public_key(key.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(nb).not_valid_after(na)
+         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+    if san:
+        b = b.add_extension(x509.SubjectAlternativeName([
+            x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address(HOST))]), False)
+    return b.sign(issuer_key, hashes.SHA256())
+
+
+def make_pki(root_name=None, inter_expired=False, leaf_nb=None, leaf_days=90):
+    rk, ik, lk = (ec.generate_private_key(ec.SECP256R1()) for _ in range(3))
+    rn = root_name or _name("Test Root", "Test")
+    root = issue(rn, rk, rn, rk, NOW - dt.timedelta(days=3000), NOW + dt.timedelta(days=3000), ca=True)
+    i_na = NOW - dt.timedelta(days=1) if inter_expired else NOW + dt.timedelta(days=1000)
+    inter = issue(_name("Test Intermediate", "Test"), ik, rn, rk, NOW - dt.timedelta(days=2000), i_na, ca=True)
+    nb = leaf_nb or NOW - dt.timedelta(days=1)
+    leaf = issue(_name("localhost"), lk, inter.subject, ik, nb, nb + dt.timedelta(days=leaf_days), san=True)
+    return SimpleNamespace(root=root, inter=inter, leaf=leaf, leaf_key=lk)
+
+
+PKI = make_pki()
+D = lambda *a: dt.datetime(*a, tzinfo=dt.timezone.utc)
+
+
+# T1
+@pytest.mark.parametrize("nb,days", [
+    (D(2017, 6, 1), None), (D(2019, 1, 1), 825), (D(2026, 3, 14, 23, 59, 59), 398),
+    (D(2026, 3, 15), 200), (D(2027, 3, 15), 100), (D(2029, 3, 15), 47), (D(2035, 1, 1), 47),
+])
+def test_cab_max_days(nb, days):
+    assert ca.cab_max_days(nb) == days
+
+
+def _dated(nb, na):
+    k = ec.generate_private_key(ec.SECP256R1())
+    return issue(_name("x"), k, _name("x"), k, nb, na)
+
+
+@pytest.mark.parametrize("na,public,expected", [
+    (D(2026, 4, 1) + dt.timedelta(days=200) - dt.timedelta(seconds=1), True, ca.PASS),   # exactly 200 days
+    (D(2026, 4, 1) + dt.timedelta(days=200), True, ca.FAIL),                              # one second over
+    (D(2026, 4, 1) + dt.timedelta(days=398), False, ca.INFO),                             # private CA
+    (D(2026, 4, 1) + dt.timedelta(days=100), False, None),                                # private, within
+])
+def test_cab_lifetime(na, public, expected):
+    r = ca.TargetResult("site", "x")
+    ca.analyze_lifetime(r, _dated(D(2026, 4, 1), na), public=public, now=D(2026, 5, 1))
+    assert statuses(r).get("cert.cab_lifetime") == expected
+
+
+def test_cab_lifetime_notes_next_limit():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_lifetime(r, _dated(D(2026, 12, 1), D(2026, 12, 1) + dt.timedelta(days=199)), True, D(2026, 12, 10))
+    f = r.findings[0]
+    assert f.status == ca.INFO and "2027-03-15 are limited to 100 days" in f.detail
+
+
+# T2: chain structure
+def chain_findings(chain, verify_error=None):
+    r = ca.TargetResult("site", "x")
+    ca.analyze_chain(r, chain, NOW, verify_error)
+    return statuses(r)
+
+
+def test_chain_complete():
+    assert chain_findings([PKI.leaf, PKI.inter]) == {"cert.chain": ca.PASS}
+
+
+def test_chain_leaf_only_is_incomplete():
+    assert chain_findings([PKI.leaf]) == {"cert.chain.incomplete": ca.WARN}
+
+
+def test_chain_self_signed_leaf_is_fine():
+    assert chain_findings([make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 30)]) == {"cert.chain": ca.PASS}
+
+
+def test_chain_root_sent_and_order():
+    assert chain_findings([PKI.leaf, PKI.inter, PKI.root]) == {"cert.chain": ca.PASS, "cert.chain.root_sent": ca.INFO}
+    assert chain_findings([PKI.leaf, PKI.root, PKI.inter]) == {"cert.chain.order": ca.WARN,
+                                                                "cert.chain.root_sent": ca.INFO}
+
+
+def test_chain_extra_and_wrong_intermediate():
+    other = make_pki()
+    assert chain_findings([PKI.leaf, PKI.inter, other.inter]) == {"cert.chain": ca.PASS, "cert.chain.extra": ca.INFO}
+    # the wrong intermediate: leaf's issuer missing, and OpenSSL could not find it either
+    s = chain_findings([PKI.leaf, other.inter], "unable to get local issuer certificate")
+    assert s == {"cert.chain.incomplete": ca.WARN, "cert.chain.extra": ca.INFO}
+
+
+def test_chain_expired_intermediate():
+    pki = make_pki(inter_expired=True)
+    assert chain_findings([pki.leaf, pki.inter]) == {"cert.chain.expired": ca.WARN}
+
+
+def _serve_chain(tmp_path, certs, key):
+    pem = tmp_path / "chain.pem"
+    pem.write_bytes(b"".join(c.public_bytes(serialization.Encoding.PEM) for c in certs))
+    kp = tmp_path / "key.pem"
+    kp.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(pem), str(kp))
+    srv = socket.create_server((HOST, 0))
+    stop = threading.Event()
+
+    def loop():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                with ctx.wrap_socket(conn, server_side=True) as s:
+                    s.recv(1)
+            except (OSError, ssl.SSLError):
+                pass
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, stop
+
+
+@pytest.mark.skipif(not hasattr(ssl.SSLSocket, "get_unverified_chain"), reason="needs Python 3.13+")
+@pytest.mark.parametrize("served,expected", [("full", "cert.chain"), ("leaf", "cert.chain.incomplete")])
+def test_live_chain(tmp_path, served, expected):
+    certs = [PKI.leaf, PKI.inter] if served == "full" else [PKI.leaf]
+    srv, stop = _serve_chain(tmp_path, certs, PKI.leaf_key)
+    root = tmp_path / "root.pem"
+    root.write_bytes(PKI.root.public_bytes(serialization.Encoding.PEM))
+    try:
+        assert len(ca._peer_chain(HOST, srv.getsockname()[1])) == len(certs)
+        r = ca.TargetResult("site", "x")
+        ca.check_certificate(r, HOST, srv.getsockname()[1], str(root), False)
+        s = statuses(r)
+        assert expected in s
+        assert s["cert.verify"] == (ca.PASS if served == "full" else ca.FAIL)
+        assert "cert.cab_lifetime" not in s  # --cafile = private CA, within limits: no note
+    finally:
+        stop.set()
+        srv.close()
+
+
+def test_chain_skipped_without_api(monkeypatch):
+    monkeypatch.setattr(ca, "_peer_chain", lambda h, p: None)
+    monkeypatch.setattr(ca, "_handshake", lambda h, p, ctx, sni=True: (
+        "TLSv1.3", None, PKI.leaf.public_bytes(serialization.Encoding.DER)))
+    r = ca.TargetResult("site", "x")
+    ca.check_certificate(r, "h", 443, None, False)
+    assert statuses(r)["cert.chain"] == ca.SKIP
+
+
+# T3: distrust
+ENTRUST_G2 = _name("Entrust Root Certification Authority - G2", "Entrust, Inc.", "See www.entrust.net/legal-terms")
+
+
+def distrust(chain, now=NOW, sct=None, monkeypatch=None):
+    if monkeypatch is not None:
+        monkeypatch.setattr(ca, "earliest_sct", lambda c: sct)
+    r = ca.TargetResult("site", "x")
+    ca.analyze_distrust(r, chain, now)
+    return r
+
+
+def test_distrust_table_loads():
+    entries = ca.load_distrust()
+    assert [e["id"] for e in entries] == ["chrome-entrust-2024", "chrome-chunghwa-netlock-2025"]
+    assert sum(len(e["roots"]) for e in entries) == 12
+    for e in entries:
+        assert e["source"].startswith("https://") and e["action"] == "distrust_sct_after"
+
+
+def test_distrust_after_cutoff_from_not_before():
+    pki = make_pki(ENTRUST_G2, leaf_nb=D(2025, 2, 1))
+    f = distrust([pki.leaf, pki.inter]).findings
+    assert [x.status for x in f] == [ca.FAIL] and "no embedded SCTs" in f[0].detail and "Chrome 131" in f[0].detail
+
+
+def test_distrust_uses_earliest_sct(monkeypatch):
+    pki = make_pki(ENTRUST_G2, leaf_nb=D(2024, 10, 1))
+    assert statuses(distrust([pki.leaf, pki.inter], sct=D(2024, 10, 1), monkeypatch=monkeypatch)) \
+        == {"cert.distrust": ca.WARN}  # predates cutoff: trusted, renewals won't be
+    assert statuses(distrust([pki.leaf, pki.inter], sct=D(2024, 11, 12), monkeypatch=monkeypatch)) \
+        == {"cert.distrust": ca.FAIL}
+    assert statuses(distrust([pki.leaf, pki.inter], sct=None, monkeypatch=monkeypatch)) \
+        == {"cert.distrust": ca.INCONCLUSIVE}  # notBefore before cutoff and no SCTs to check
+
+
+def test_distrust_before_enforcement_is_warn():
+    pki = make_pki(ENTRUST_G2, leaf_nb=D(2025, 2, 1))
+    assert statuses(distrust([pki.leaf, pki.inter], now=D(2024, 11, 1))) == {"cert.distrust": ca.WARN}
+
+
+@pytest.mark.parametrize("root_name", [
+    _name(None, "Chunghwa Telecom Co., Ltd.", "ePKI Root Certification Authority"),   # OU-only root
+    _name("NetLock Arany (Class Gold) Főtanúsítvány", "NetLock Kft."),               # accented name
+])
+def test_distrust_chunghwa_netlock(root_name):
+    pki = make_pki(root_name, leaf_nb=D(2025, 9, 1))
+    assert statuses(distrust([pki.leaf, pki.inter])) == {"cert.distrust": ca.FAIL}
+
+
+def test_distrust_requires_all_match_attributes():
+    pki = make_pki(_name("Entrust Root Certification Authority - G2", "Not Entrust"), leaf_nb=D(2025, 2, 1))
+    assert distrust([pki.leaf, pki.inter]).findings == []
+    assert distrust([PKI.leaf, PKI.inter]).findings == []
+
+
+def test_earliest_sct_min_and_utc():
+    fake = SimpleNamespace(extensions=SimpleNamespace(get_extension_for_class=lambda c: SimpleNamespace(value=[
+        SimpleNamespace(timestamp=dt.datetime(2025, 3, 2, 10)), SimpleNamespace(timestamp=dt.datetime(2025, 3, 1, 9))])))
+    assert ca.earliest_sct(fake) == D(2025, 3, 1, 9)
+    assert ca.earliest_sct(PKI.leaf) is None

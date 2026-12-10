@@ -1,0 +1,53 @@
+{
+  "_comment": "Root-program distrust actions (roadmap T3). Roots are matched on the issuer name of the presented chain (servers do not send roots): every attribute in 'match' must equal the name's attribute. 'subject' and 'sha256' are the root's full subject and certificate fingerprint as linked from the source (crt.sh), kept for reference. Action distrust_sct_after: certificates whose earliest embedded SCT is after 'cutoff' are not trusted. Add entries only from primary sources.",
+  "version": "2026-12-10",
+  "entries": [
+    {
+      "id": "chrome-entrust-2024",
+      "program": "Chrome",
+      "since_version": "Chrome 131",
+      "action": "distrust_sct_after",
+      "cutoff": "2024-11-11T23:59:59Z",
+      "source": "https://security.googleblog.com/2024/06/sustaining-digital-certificate-security.html",
+      "roots": [
+        {"match": {"CN": "Entrust Root Certification Authority - EC1", "O": "Entrust, Inc."},
+         "sha256": "02ED0EB28C14DA45165C566791700D6451D7FB56F0B2AB1D3B8EB070E56EDFF5"},
+        {"match": {"CN": "Entrust Root Certification Authority - G2", "O": "Entrust, Inc."},
+         "sha256": "43DF5774B03E7FEF5FE40D931A7BEDF1BB2E6B42738C4E6D3841103D3AA7F339"},
+        {"match": {"CN": "Entrust.net Certification Authority (2048)", "O": "Entrust.net"},
+         "sha256": "6DC47172E01CBCB0BF62580D895FE2B8AC9AD4F873801E0C10B9C837D21EB177"},
+        {"match": {"CN": "Entrust Root Certification Authority", "O": "Entrust, Inc."},
+         "sha256": "73C176434F1BC6D5ADF45B0E76E727287C8DE57616C1E6E6141A2B2CBC7D8E4C"},
+        {"match": {"CN": "Entrust Root Certification Authority - G4", "O": "Entrust, Inc."},
+         "sha256": "DB3517D1F6732A2D5AB97C533EC70779EE3270A62FB4AC4238372460E6F01E88"},
+        {"match": {"CN": "AffirmTrust Commercial", "O": "AffirmTrust"},
+         "sha256": "0376AB1D54C5F9803CE4B2E201A0EE7EEF7B57B636E8A93C9B8D4860C96F5FA7"},
+        {"match": {"CN": "AffirmTrust Networking", "O": "AffirmTrust"},
+         "sha256": "0A81EC5A929777F145904AF38D5D509F66B5E2C58FCDB531058B0E17F3F0B41B"},
+        {"match": {"CN": "AffirmTrust Premium", "O": "AffirmTrust"},
+         "sha256": "70A73F7F376B60074248904534B11482D5BF0E698ECC498DF52577EBF2E93B9A"},
+        {"match": {"CN": "AffirmTrust Premium ECC", "O": "AffirmTrust"},
+         "sha256": "BD71FDF6DA97E4CF62D1647ADD2581B07D79ADF8397EB4ECBA9C5E8488821423"}
+      ]
+    },
+    {
+      "id": "chrome-chunghwa-netlock-2025",
+      "program": "Chrome",
+      "since_version": "Chrome 139",
+      "action": "distrust_sct_after",
+      "cutoff": "2025-07-31T23:59:59Z",
+      "source": "https://blog.google/security/sustaining-digital-certificate-security-chrome-root-store-changes/",
+      "roots": [
+        {"match": {"OU": "ePKI Root Certification Authority", "O": "Chunghwa Telecom Co., Ltd."},
+         "subject": "OU=ePKI Root Certification Authority,O=Chunghwa Telecom Co., Ltd.,C=TW",
+         "sha256": "c0a6f4dc63a24bfdcf54ef2a6a082a0a72de35803e2ff5ff527ae5d87206dfd5"},
+        {"match": {"CN": "HiPKI Root CA - G1", "O": "Chunghwa Telecom Co., Ltd."},
+         "subject": "CN=HiPKI Root CA - G1,O=Chunghwa Telecom Co., Ltd.,C=TW",
+         "sha256": "f015ce3cc239bfef064be9f1d2c417e1a0264a0a94be1f0c8d121864eb6949cc"},
+        {"match": {"CN": "NetLock Arany (Class Gold) Főtanúsítvány", "O": "NetLock Kft."},
+         "subject": "CN=NetLock Arany (Class Gold) Főtanúsítvány,OU=Tanúsítványkiadók (Certification Services),O=NetLock Kft.,L=Budapest,C=HU",
+         "sha256": "6c61dac3a2def031506be036d2a6fe401994fbd13df9c8d466599274c446ec98"}
+      ]
+    }
+  ]
+}
