@@ -9,11 +9,13 @@ An outside-in audit of encryption settings for your own web apps, APIs and mobil
 - Python 3.10+
 - [`cryptography`](https://pypi.org/project/cryptography/)
 - Optional: [`androguard`](https://pypi.org/project/androguard/) for APK manifest checks (skipped if not installed)
+- Optional: [`dnspython`](https://pypi.org/project/dnspython/) for `--dns` (skipped if not installed)
 - Optional: OpenSSL 3.5+ CLI on `PATH`, or passed with `--openssl`, for the post-quantum (ML-KEM) check (skipped if not available)
 
 ```sh
 pip install cryptography            # required
 pip install androguard              # optional, APK manifest checks
+pip install dnspython               # optional, DNS checks
 ```
 
 ## Usage
@@ -45,6 +47,7 @@ ipa  builds/MyApp.ipa
 | Option | Description |
 |---|---|
 | `--site HOST[:PORT]` | Audit a TLS endpoint (repeatable). IPv6 as `[addr]:port`. |
+| `--dns DOMAIN` | DNS checks for a domain (repeatable; needs dnspython): DNSSEC, CAA, HTTPS record and ECH. Read-only queries through the system resolver. Also `dns domain` lines in `--targets`. |
 | `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). `--apk` also takes `.aab` bundles and split-APK sets (`.apks`, `.xapk`, zipped splits). |
 | `--targets FILE` | Read targets from a file (format above). |
 | `--cafile FILE` | CA bundle for an internal CA. |
@@ -105,6 +108,25 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **JWTs** (decode-only, never verified; tokens are redacted in the report): found in cookies, `Location`, page URLs and the body. `alg: none` (FAIL); `jku`/`x5u`/`jwk` headers, path or SQL characters in `kid`, no `exp`, tokens in URLs, JWE `RSA1_5` or `zip` (WARN); HS* algorithms, lifetime over 24 h, no `aud`, personal data in the payload (INFO)
 - **OIDC:** if `/.well-known/openid-configuration` exists, `none` advertised for ID-token signing (FAIL) or `RSA1_5` for encryption (WARN). The `jwks_uri` is fetched only on the target's own origin: private key members such as `d` or `k` published (FAIL), RSA keys under 2048 bits (FAIL), duplicate `kid`s (WARN)
 - **Cipher preconditions:** suites enabling RSA key exchange (ROBOT), static (EC)DH (Raccoon) and 64-bit block ciphers (Sweet32) are named (INFO). These are preconditions, not tests for the attacks
+
+### DNS (`--dns`)
+
+- **DNSSEC:**
+  - **FAIL:** a "bogus" zone that validating resolvers won't resolve: a DS at the parent with no DNSKEY, a DS matching no DNSKEY, or DNSKEY/SOA signatures that don't validate (including expired ones).
+  - **WARN:** the zone isn't signed; it's signed but the parent has no DS; or every DS uses an algorithm validators treat as insecure.
+  - **WARN:** an RRSIG with less than the smaller of 3 days or a quarter of its own validity left (a signer that may have stopped). Online signers with short windows aren't flagged.
+  - The parent's DS is taken from the resolver; the chain above it isn't validated.
+- **DNSSEC algorithms** (IANA registry, canonical per RFC 9904):
+  - **FAIL:** algorithms 1/3/5/6/7/12, including RSASHA1, which RFC 9905 says MUST NOT be used for signing.
+  - **WARN:** algorithm 10.
+  - **PASS:** algorithms 8/13/14/15/16.
+  - **WARN:** RSA keys under 2048 bits (a tool threshold, not an RFC rule).
+  - **DS digests:** SHA-1 alone is WARN, and INFO next to SHA-256; GOST is FAIL.
+  - **NSEC3 (RFC 9276):** iterations > 0 is WARN and > 100 is FAIL; a salt is INFO. NSEC (zone walking) is INFO.
+- **CAA:** searched from the name up to the TLD (RFC 8659). It lists the allowed issuers.
+  - **INFO:** no CAA record, so any CA may issue; also a missing `iodef` contact.
+  - **WARN:** an unknown critical tag, which makes compliant CAs refuse to issue.
+- **HTTPS record and ECH:** whether an HTTPS (SVCB) record exists and its ALPN, plus any published Encrypted Client Hello config (KEM, cipher suites, public name). All INFO.
 
 ### Android (`--apk`)
 

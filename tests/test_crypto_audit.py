@@ -1085,14 +1085,15 @@ def test_refs_for_longest_prefix(check, must_have):
     assert must_have in ca.refs_for(check)
 
 
-@pytest.mark.parametrize("check", ["connect", "http.fetch", "apk.open", "ipa.open", "code.scan", "code.scan_limit"])
+@pytest.mark.parametrize("check", ["connect", "http.fetch", "apk.open", "ipa.open", "code.scan", "code.scan_limit",
+                                   "dns.lookup"])
 def test_operational_results_have_no_refs(check):
     assert ca.refs_for(check) == []
 
 
 def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
-                    r"|NIST IR 8547|NIST SP 800-\d+[A-Za-z]*\d*|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,})$")
+                    r"|NIST IR 8547|NIST SP 800-\d+[A-Za-z]*\d*|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,}|RFC \d{4,5})$")
     for key, refs in ca.REFS.items():
         # an empty list is an explicit "no refs" override of a broader prefix
         assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
@@ -3295,3 +3296,212 @@ def test_cbom_empty_and_cli(strong_server, tmp_path):
     validate_cbom(bom)
     names = {c["name"] for c in bom["components"]}
     assert {"TLSv1.2", "TLSv1.3", "AES-128-GCM", "ECDHE", "x25519"} <= names
+
+
+# ---------------- Phase 3 DNS: D1 DNSSEC, D2 algorithms, D6 CAA, D10 HTTPS RR ----------------
+import dns.dnssec  # noqa: E402
+import dns.name  # noqa: E402
+import dns.rdata  # noqa: E402
+import dns.rrset  # noqa: E402
+
+ZONE = "example.test"
+ZN = dns.name.from_text(ZONE)
+SOA_TEXT = "ns1.example.test. host.example.test. 1 7200 3600 1209600 3600"
+
+
+def rrset(name, rtype, *texts):
+    return dns.rrset.from_text(name if name.endswith(".") else name + ".", 3600, "IN", rtype, *texts)
+
+
+def signed(rrs, key, dnskey, days_left=20):
+    sig = dns.dnssec.sign(rrs, key, ZN, dnskey, inception=NOW - dt.timedelta(days=1),
+                          expiration=NOW + dt.timedelta(days=days_left))
+    return dns.rrset.from_rdata(rrs.name, 3600, sig)
+
+
+def make_zone(alg=13, days_left=20, ds_from_other_key=False, soa_signed_by_other=False, ds=True,
+              nsec3=None, extra=None):
+    key = ec.generate_private_key(ec.SECP256R1())
+    dnskey = dns.dnssec.make_dnskey(key.public_key(), alg, flags=257)
+    keys = dns.rrset.from_rdata(ZN, 3600, dnskey)
+    soa = rrset(ZONE, "SOA", SOA_TEXT)
+    other = ec.generate_private_key(ec.SECP256R1())
+    other_key = dns.dnssec.make_dnskey(other.public_key(), alg, flags=257)
+    z = {(ZONE, "DNSKEY"): ca.DnsAnswer("ok", keys, signed(keys, key, dnskey, days_left)),
+         (ZONE, "SOA"): ca.DnsAnswer("ok", soa, signed(soa, other if soa_signed_by_other else key,
+                                                     other_key if soa_signed_by_other else dnskey, days_left))}
+    if ds:
+        d = dns.dnssec.make_ds(ZN, other_key if ds_from_other_key else dnskey, "SHA256")
+        z[(ZONE, "DS")] = ca.DnsAnswer("ok", dns.rrset.from_rdata(ZN, 3600, d))
+    if nsec3:
+        z[(ZONE, "NSEC3PARAM")] = ca.DnsAnswer("ok", rrset(ZONE, "NSEC3PARAM", nsec3))
+    z.update(extra or {})
+    return z
+
+
+def fake_dns(monkeypatch, zone):
+    def lookup(name, rtype, dnssec=False):
+        a = zone.get((name.rstrip("."), rtype))
+        if isinstance(a, ca.DnsAnswer):
+            return a
+        return ca.DnsAnswer(a or "nodata")
+    monkeypatch.setattr(ca, "dns_lookup", lookup)
+
+
+def dnssec_result(monkeypatch, zone, now=NOW):
+    fake_dns(monkeypatch, zone)
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_dnssec(r, ZONE, now)
+    return r
+
+
+def test_dnssec_valid(monkeypatch):
+    s = statuses(dnssec_result(monkeypatch, make_zone()))
+    assert s == {"dns.dnssec": ca.PASS, "dns.dnssec.alg.13": ca.PASS, "dns.dnssec.nsec3": ca.INFO}
+
+
+def test_dnssec_expiring_soon(monkeypatch):
+    # 30-day signatures with 2 days left: stale signer
+    z = make_zone(days_left=30)
+    assert statuses(dnssec_result(monkeypatch, z, now=NOW + dt.timedelta(days=27)))["dns.dnssec.expiry"] == ca.WARN
+    # online signer: 3-day window (inception -1 d, expiry +2 d) with 2 days left is normal
+    assert "dns.dnssec.expiry" not in statuses(dnssec_result(monkeypatch, make_zone(days_left=2)))
+
+
+@pytest.mark.parametrize("kw,expected", [
+    ({"ds_from_other_key": True}, ca.FAIL),     # DS matches no DNSKEY
+    ({"soa_signed_by_other": True}, ca.FAIL),   # signature by a key not in the DNSKEY set
+    ({"ds": False}, ca.WARN),                   # island: no DS at the parent
+])
+def test_dnssec_broken(monkeypatch, kw, expected):
+    r = dnssec_result(monkeypatch, make_zone(**kw))
+    first = next(f for f in r.findings if f.check == "dns.dnssec")
+    assert first.status == expected
+
+
+def test_dnssec_expired_signature_is_bogus(monkeypatch):
+    r = dnssec_result(monkeypatch, make_zone(), now=NOW + dt.timedelta(days=40))
+    assert statuses(r)["dns.dnssec"] == ca.FAIL and "does not validate" in r.findings[-1].detail
+
+
+def test_dnssec_unsigned_and_ds_without_dnskey(monkeypatch):
+    assert statuses(dnssec_result(monkeypatch, {})) == {"dns.dnssec": ca.WARN}
+    z = make_zone()
+    del z[(ZONE, "DNSKEY")]
+    assert statuses(dnssec_result(monkeypatch, z)) == {"dns.dnssec": ca.FAIL}
+    assert statuses(dnssec_result(monkeypatch, {(ZONE, "DS"): ca.DnsAnswer("error", error="timeout")})) \
+        == {"dns.dnssec": ca.INCONCLUSIVE}
+
+
+def test_dnssec_rsasha1_only_is_insecure(monkeypatch):
+    rk = rsa.generate_private_key(65537, 1024)
+    dnskey = dns.dnssec.make_dnskey(rk.public_key(), 5, flags=257)
+    keys = dns.rrset.from_rdata(ZN, 3600, dnskey)
+    ds = rrset(ZONE, "DS", f"{dns.dnssec.key_id(dnskey)} 5 1 {'ab' * 20}")
+    r = dnssec_result(monkeypatch, {(ZONE, "DNSKEY"): ca.DnsAnswer("ok", keys), (ZONE, "DS"): ca.DnsAnswer("ok", ds)})
+    s = statuses(r)
+    assert s["dns.dnssec"] == ca.WARN and "effectively unsigned" in r.findings[-1].detail
+    assert s["dns.dnssec.alg.5"] == ca.FAIL and s["dns.dnssec.rsa_size"] == ca.WARN
+    assert s["dns.dnssec.ds_digest"] == ca.WARN                      # SHA-1 DS only
+    assert ca.dnskey_rsa_bits(dnskey) == 1024
+
+
+@pytest.mark.parametrize("alg,status", [(8, ca.PASS), (10, ca.WARN), (15, ca.PASS), (1, ca.FAIL), (12, ca.FAIL)])
+def test_dnssec_algorithm_table(alg, status, monkeypatch):
+    fake_dns(monkeypatch, {})
+    key = rrset(ZONE, "DNSKEY", f"257 3 {alg} AwEAAQ==")
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_dnssec_algorithms(r, ZONE, [], list(key))
+    assert statuses(r)[f"dns.dnssec.alg.{alg}"] == status
+
+
+@pytest.mark.parametrize("param,expected", [
+    ("1 0 0 -", {"dns.dnssec.nsec3": ca.PASS}),
+    ("1 0 0 aabbcc", {"dns.dnssec.nsec3": ca.INFO}),
+    ("1 0 10 aabbcc", {"dns.dnssec.nsec3": ca.WARN}),
+    ("1 0 150 -", {"dns.dnssec.nsec3": ca.FAIL}),
+    ("1 1 0 -", {"dns.dnssec.nsec3": ca.PASS, "dns.dnssec.nsec3_optout": ca.INFO}),
+])
+def test_nsec3_params(monkeypatch, param, expected):
+    fake_dns(monkeypatch, {(ZONE, "NSEC3PARAM"): ca.DnsAnswer("ok", rrset(ZONE, "NSEC3PARAM", param))})
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_dnssec_algorithms(r, ZONE, [], [])
+    assert statuses(r) == expected
+
+
+def test_ds_digest_mix(monkeypatch):
+    fake_dns(monkeypatch, {})
+    ds = list(rrset(ZONE, "DS", f"1 13 1 {'ab' * 20}", f"1 13 2 {'cd' * 32}"))
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_dnssec_algorithms(r, ZONE, ds, [])
+    assert statuses(r)["dns.dnssec.ds_digest"] == ca.INFO
+
+
+def caa(monkeypatch, zone, domain="www.example.test"):
+    fake_dns(monkeypatch, zone)
+    r = ca.TargetResult("dns", domain)
+    ca.analyze_caa(r, domain)
+    return r
+
+
+def test_caa_inherited_from_parent(monkeypatch):
+    r = caa(monkeypatch, {("example.test", "CAA"): ca.DnsAnswer("ok", rrset(
+        "example.test", "CAA", '0 issue "letsencrypt.org"', '0 issuewild ";"', '0 iodef "mailto:s@example.test"'))})
+    assert statuses(r) == {"dns.caa": ca.PASS}
+    d = r.findings[0].detail
+    assert "inherited from example.test" in d and "letsencrypt.org" in d and "issuewild none" in d
+
+
+def test_caa_none_critical_and_no_iodef(monkeypatch):
+    assert statuses(caa(monkeypatch, {})) == {"dns.caa": ca.INFO}
+    r = caa(monkeypatch, {("www.example.test", "CAA"): ca.DnsAnswer("ok", rrset(
+        "www.example.test", "CAA", '0 issue "pki.goog"', '128 futuretag "x"'))})
+    assert statuses(r) == {"dns.caa": ca.PASS, "dns.caa.critical": ca.WARN, "dns.caa.iodef": ca.INFO}
+
+
+def ech_config_list(public_name="cover.example.test"):
+    pk = bytes(32)
+    contents = (b"\x07" + struct.pack("!H", 0x0020) + struct.pack("!H", len(pk)) + pk
+                + struct.pack("!H", 8) + struct.pack("!HH", 1, 1) + struct.pack("!HH", 1, 3)
+                + b"\x00" + bytes([len(public_name)]) + public_name.encode() + b"\x00\x00")
+    cfg = struct.pack("!HH", 0xFE0D, len(contents)) + contents
+    return struct.pack("!H", len(cfg)) + cfg
+
+
+def test_parse_ech_configs():
+    assert ca.parse_ech_configs(ech_config_list()) == [{
+        "version": 0xFE0D, "kem": "DHKEM(X25519)", "public_name": "cover.example.test",
+        "suites": ["HKDF-SHA256/AES-128-GCM", "HKDF-SHA256/ChaCha20Poly1305"]}]
+
+
+def test_https_rr_with_ech(monkeypatch):
+    ech = base64.b64encode(ech_config_list()).decode()
+    fake_dns(monkeypatch, {(ZONE, "HTTPS"): ca.DnsAnswer("ok", rrset(ZONE, "HTTPS", f"1 . alpn=h3,h2 ech={ech}"))})
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_https_rr(r, ZONE)
+    assert statuses(r) == {"dns.https_rr": ca.INFO, "dns.ech": ca.INFO}
+    assert "ALPN h3, h2" in r.findings[0].detail and "cover.example.test DHKEM(X25519)" in r.findings[1].detail
+    fake_dns(monkeypatch, {})
+    r = ca.TargetResult("dns", ZONE)
+    ca.analyze_https_rr(r, ZONE)
+    assert statuses(r) == {"dns.https_rr": ca.INFO} and "No HTTPS" in r.findings[0].detail
+
+
+def test_audit_dns(monkeypatch):
+    z = make_zone(extra={(ZONE, "CAA"): ca.DnsAnswer("ok", rrset(ZONE, "CAA", '0 issue "letsencrypt.org"'))})
+    fake_dns(monkeypatch, z)
+    monkeypatch.setattr(ca, "BASELINE", ca.Profile(as_of=NOW))
+    r = ca.audit_dns("Example.Test.")
+    assert r.kind == "dns" and r.target == ZONE and r.worst == ca.INFO
+    fake_dns(monkeypatch, {(ZONE, "SOA"): "nxdomain"})
+    assert statuses(ca.audit_dns(ZONE)) == {"dns.lookup": ca.FAIL}
+    monkeypatch.setattr(ca, "dns", None)
+    assert statuses(ca.audit_dns(ZONE)) == {"dns.lookup": ca.SKIP}
+
+
+def test_cli_dns_and_targets_file(monkeypatch, tmp_path):
+    fake_dns(monkeypatch, {})
+    assert ca.main(["--dns", ZONE, "--no-color", "--fail-on", "warn"]) == 1   # unsigned zone: WARN
+    t = tmp_path / "t.txt"
+    t.write_text(f"dns {ZONE}\n")
+    assert ca.parse_targets(str(t)) == [("dns", ZONE)]
