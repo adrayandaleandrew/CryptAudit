@@ -15,13 +15,13 @@ implemented **and** has tests, then update the progress table.
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
-| 1 | Free passive wins | none | 9 / 16 |
+| 1 | Free passive wins | none | 16 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **14 / 79** |
+| **Total** | | | **21 / 79** |
 
 ---
 
@@ -58,15 +58,20 @@ Makes every later check cheaper and safer to add.
   - Structural check of `get_unverified_chain()` (Python 3.13+) plus the OpenSSL verify error; no AIA `caIssuers` fetch (would contact the CA).
 - [x] **T3** CA distrust table (Entrust, Chunghwa, Netlock, legacy Sectigo roots), versioned JSON with sources · passive · FP Low · Pri High
   - `profiles/ca_distrust.json`: Entrust/AffirmTrust (9 roots) and Chunghwa/NetLock (3 roots), root names and cutoffs checked against Google's posts on 2026-12-10. Not yet encoded: legacy Sectigo/COMODO schedule and eMudhra (need primary sources), Apple/Mozilla Entrust cutoffs.
-- [ ] **T10** Tag static RSA / static DH suites as ROBOT / Raccoon preconditions · passive · FP Low · Pri Med
+- [x] **T10** Tag static RSA / static DH suites as ROBOT / Raccoon preconditions · passive · FP Low · Pri Med
 
 ### Web and API
-- [ ] **H1** Credentials over insecure channels: password forms posting to HTTP or via GET, credentials in URLs, Basic auth over HTTP · passive · FP Low · Pri High
-- [ ] **H2** Cookie scoping: SameSite, `__Host-`/`__Secure-` prefixes, session cookies with `Domain` · passive · FP Low · Pri High
-- [ ] **H3a** JWT decode-only analysis: `alg`, `jku`/`x5u`/`jwk`, `kid`, missing `exp`/`aud`, long lifetime, PII in payload · passive · FP Low · Pri High
-- [ ] **H4** OIDC discovery + JWKS: RSA <2048, `none`/`RSA1_5` advertised, private key members exposed · passive · FP Low · Pri High
-- [ ] **H13** HSTS preload eligibility (`includeSubDomains`, `preload`, max-age ≥ 31536000, HSTS on redirect) · passive · FP Low · Pri Med
-- [ ] **H15** Deprecated/hygiene headers: `Expect-CT` / `Public-Key-Pins` → "remove", Referrer-Policy, BREACH hint · passive · FP Low · Pri Low
+- [x] **H1** Credentials over insecure channels: password forms posting to HTTP or via GET, credentials in URLs, Basic auth over HTTP · passive · FP Low · Pri High
+  - Landing page (`/`) and the plain-HTTP response only; no crawling. Secret-looking URL parameters are matched by key name, never by value.
+- [x] **H2** Cookie scoping: SameSite, `__Host-`/`__Secure-` prefixes, session cookies with `Domain` · passive · FP Low · Pri High
+- [x] **H3a** JWT decode-only analysis: `alg`, `jku`/`x5u`/`jwk`, `kid`, missing `exp`/`aud`, long lifetime, PII in payload · passive · FP Low · Pri High
+  - Tokens from cookies, `Location`, page URLs and the landing-page body; JS bundles not fetched. Tokens are redacted in output; never verified or forged. HS* is INFO (algorithm confusion needs the verifier's config, which is not visible).
+- [x] **H4** OIDC discovery + JWKS: RSA <2048, `none`/`RSA1_5` advertised, private key members exposed · passive · FP Low · Pri High
+  - `jwks_uri` is fetched only when it is on the target's own https origin (INFO otherwise). RSA <2048 in JWKS is FAIL, matching `cert.key`.
+- [x] **H13** HSTS preload eligibility (`includeSubDomains`, `preload`, max-age ≥ 31536000, HSTS on redirect) · passive · FP Low · Pri Med
+  - Graded only when the `preload` directive is present (a site that has not asked to be preloaded is not a finding). www-over-HTTPS not checked.
+- [x] **H15** Deprecated/hygiene headers: `Expect-CT` / `Public-Key-Pins` → "remove", Referrer-Policy, BREACH hint · passive · FP Low · Pri Low
+  - `Clear-Site-Data` on logout not checked (needs a logout URL). BREACH = compressed response + token-like form field, INFO only.
 
 ## Phase 2: Raw TLS engine (hand-built ClientHello + ServerHello parser, ~200–300 lines)
 

@@ -3,6 +3,7 @@ import http.client
 import http.server
 import io
 import ipaddress
+import base64
 import json
 import os
 import plistlib
@@ -480,13 +481,18 @@ def _headers(raw: str) -> http.client.HTTPMessage:
     return http.client.parse_headers(io.BytesIO(raw.replace("\n", "\r\n").encode() + b"\r\n"))
 
 
-def _fake_http(monkeypatch, https=None, plain=None):
-    """https/plain: (status, header text) or an Exception to raise."""
+def _fake_http(monkeypatch, https=None, plain=None, paths=None):
+    """https/plain: (status, header text[, body]) or an Exception to raise, for "/".
+    paths: {path: spec} for other HTTPS paths; anything else is a 404."""
     def fake(host, port, path="/", tls=True, cafile=None, insecure=True):
-        spec = https if tls else plain
+        if path != "/":
+            spec = (paths or {}).get(path, (404, ""))
+        else:
+            spec = https if tls else plain
         if isinstance(spec, Exception):
             raise spec
-        return spec[0], _headers(spec[1])
+        body = spec[2] if len(spec) > 2 else b""
+        return spec[0], _headers(spec[1]), body.encode() if isinstance(body, str) else body
     monkeypatch.setattr(ca, "_http", fake)
 
 
@@ -1082,7 +1088,7 @@ def test_operational_results_have_no_refs(check):
 
 def test_refs_are_well_formed_and_unique():
     rx = re.compile(r"^(CWE-\d+|ASVS 5\.0 \d+\.\d+\.\d+|WSTG-[A-Z]+-\d\d|PCI DSS \d+(\.\d+)*"
-                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4})$")
+                    r"|NIST IR 8547|MASVS-[A-Z]+-\d|MASTG-TEST-\d{4}|CVE-\d{4}-\d{4,})$")
     for key, refs in ca.REFS.items():
         # an empty list is an explicit "no refs" override of a broader prefix
         assert refs or any(key.startswith(k + ".") for k in ca.REFS), key
@@ -2411,3 +2417,287 @@ def test_earliest_sct_min_and_utc():
         SimpleNamespace(timestamp=dt.datetime(2025, 3, 2, 10)), SimpleNamespace(timestamp=dt.datetime(2025, 3, 1, 9))])))
     assert ca.earliest_sct(fake) == D(2025, 3, 1, 9)
     assert ca.earliest_sct(PKI.leaf) is None
+
+
+# ---------------- T10: cipher precondition tags ----------------
+@pytest.mark.parametrize("name,kx", [
+    ("AES128-SHA", "rsa"), ("AES256-GCM-SHA384", "rsa"), ("DES-CBC3-SHA", "rsa"), ("RC4-SHA", "rsa"),
+    ("CAMELLIA128-SHA", "rsa"), ("ECDHE-RSA-AES128-GCM-SHA256", "other"), ("DHE-RSA-AES256-SHA", "other"),
+    ("EDH-RSA-DES-CBC3-SHA", "other"), ("ADH-AES128-SHA", "other"), ("AECDH-NULL-SHA", "other"),
+    ("PSK-AES128-CBC-SHA", "other"), ("SRP-AES-128-CBC-SHA", "other"),
+    ("DH-RSA-AES128-SHA", "static-dh"), ("ECDH-ECDSA-AES128-SHA", "static-dh"),
+])
+def test_cipher_kx(name, kx):
+    assert ca.cipher_kx(name) == kx
+
+
+def test_cipher_precondition_tags_are_info_and_named():
+    r = ca.TargetResult("site", "x")
+    ca.tag_cipher_preconditions(r, {"AES128-SHA", "DES-CBC3-SHA", "ECDH-RSA-AES128-SHA", "ECDHE-RSA-AES128-GCM-SHA256"})
+    by = {f.check: f for f in r.findings}
+    assert {k: f.status for k, f in by.items()} == {"cipher.robot": ca.INFO, "cipher.raccoon": ca.INFO,
+                                                    "cipher.sweet32": ca.INFO}
+    assert "ROBOT precondition" in by["cipher.robot"].detail and "not a test" in by["cipher.robot"].detail
+    assert "CVE-2020-1968" in by["cipher.raccoon"].refs and "CVE-2016-2183" in by["cipher.sweet32"].refs
+    r = ca.TargetResult("site", "x")
+    ca.tag_cipher_preconditions(r, {"ECDHE-RSA-AES128-GCM-SHA256"})
+    assert r.findings == []
+
+
+# ---------------- H13: HSTS preload ----------------
+@pytest.mark.parametrize("hsts,expected", [
+    ("max-age=63072000; includeSubDomains; preload", ca.PASS),
+    ('max-age="31536000"; includesubdomains; preload', ca.PASS),   # quoted, case-insensitive
+    ("max-age=15552000; includeSubDomains; preload", ca.WARN),
+    ("max-age=63072000; preload", ca.WARN),
+    ("max-age=63072000; includeSubDomains", None),                  # not requested: no finding
+])
+def test_hsts_preload(hsts, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_hsts_preload(r, hsts)
+    assert statuses(r).get("http.hsts_preload") == expected
+
+
+# ---------------- H2: cookie scoping ----------------
+@pytest.mark.parametrize("raw,expected", [
+    ("__Host-sid=1; Secure; HttpOnly; Path=/; SameSite=Lax", {}),
+    ("__Host-sid=1; Secure; HttpOnly; Path=/app; SameSite=Lax", {"cookie.__Host-sid.prefix": ca.WARN}),
+    ("__Host-sid=1; Secure; Path=/; Domain=example.com; SameSite=Lax",
+     {"cookie.__Host-sid.prefix": ca.WARN, "cookie.__Host-sid.domain": ca.INFO}),
+    ("__Secure-x=1; Path=/", {"cookie.__Secure-x.prefix": ca.WARN}),
+    ("pref=1; SameSite=None", {"cookie.pref.samesite": ca.WARN}),
+    ("session_id=1; Secure; HttpOnly", {"cookie.session_id.samesite": ca.INFO}),
+    ("auth=1; Secure; HttpOnly; SameSite=Lax; Domain=.example.com", {"cookie.auth.domain": ca.INFO}),
+    ("JSESSIONID=1; Secure; HttpOnly; SameSite=Strict", {"cookie.JSESSIONID.default_name": ca.INFO}),
+    ("theme=dark", {}),                                              # not session-like: no SameSite note
+])
+def test_cookie_scope(raw, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_cookie_scope(r, *ca.parse_set_cookie(raw))
+    assert statuses(r) == expected
+
+
+def test_cookie_scope_runs_in_check_http(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Set-Cookie: PHPSESSID=1; Secure; HttpOnly\n"))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    s = statuses(r)
+    assert s["cookie.PHPSESSID"] == ca.PASS and s["cookie.PHPSESSID.samesite"] == ca.INFO
+    assert s["cookie.PHPSESSID.default_name"] == ca.INFO
+    assert "WSTG-SESS-02" in next(f for f in r.findings if f.check == "cookie.PHPSESSID.samesite").refs
+
+
+# ---------------- H15: header hygiene ----------------
+@pytest.mark.parametrize("hdrs,body,expected", [
+    ("Expect-CT: max-age=0\nPublic-Key-Pins: pin-sha256=\"x\"\n", b"",
+     {"http.header.expect-ct": ca.INFO, "http.header.public-key-pins": ca.INFO}),
+    ("Referrer-Policy: unsafe-url\n", b"", {"http.referrer_policy": ca.WARN}),
+    ("Referrer-Policy: no-referrer-when-downgrade\n", b"", {"http.referrer_policy": ca.INFO}),
+    ("Referrer-Policy: unsafe-url, strict-origin-when-cross-origin\n", b"", {}),  # last known value wins
+    ("Referrer-Policy: strict-origin-when-cross-origin\n", b"", {}),
+    ("Content-Encoding: gzip\n", b'<form><input type="hidden" name="csrf_token" value="abc"></form>',
+     {"http.breach": ca.INFO}),
+    ("Content-Encoding: gzip\n", b"<p>no forms</p>", {}),
+    ("", b'<input name="csrf_token">', {}),                       # not compressed
+])
+def test_header_hygiene(hdrs, body, expected):
+    r = ca.TargetResult("site", "x")
+    ca.check_header_hygiene(r, _headers(hdrs), body)
+    assert statuses(r) == expected
+
+
+def test_http_decompresses_gzip_body(strong_server):
+    status, headers, body = ca._http(HOST, strong_server.port)
+    assert status == 200 and body == b"ok"
+
+
+# ---------------- H1: credentials over insecure channels ----------------
+def creds(body, hdrs="Content-Type: text/html\n", url="https://h:443/", over_http=False):
+    r = ca.TargetResult("site", "x")
+    ca.check_credentials(r, url, _headers(hdrs), body.encode(), over_http)
+    return r
+
+
+@pytest.mark.parametrize("body,expected", [
+    ('<form method="post" action="/login"><input type="password" name="p"></form>', {}),
+    ('<form method="post" action="http://h/login"><input type="password"></form>', {"http.credentials.form": ca.FAIL}),
+    ('<base href="http://h/"><form method="post" action="login"><input type="password"></form>',
+     {"http.credentials.form": ca.FAIL}),                                   # relative action resolved via <base>
+    ('<form action="/login"><input type="PASSWORD"></form>', {"http.credentials.get": ca.WARN}),
+    ('<form method="get" action="http://h/q"><input type="text"></form>', {}),  # no password field
+    ('<a href="/reset?token=abc&x=1">r</a><img src="/i.png;jsessionid=XYZ">', {"http.credentials.url": ca.WARN}),
+    ('<a href="/search?q=password">s</a>', {}),                             # value, not key
+    ("<form><input type=password><p>cut off", {"http.credentials.get": ca.WARN}),  # unclosed form still parsed
+])
+def test_credentials(body, expected):
+    assert statuses(creds(body)) == expected
+
+
+def test_credentials_url_detail_and_location():
+    r = creds("", hdrs="Location: https://h/cb?access_token=x&state=1\n")
+    assert statuses(r) == {"http.credentials.url": ca.WARN} and "access_token" in r.findings[0].detail
+    assert "CWE-598" in r.findings[0].refs
+    assert statuses(creds('<a href="/x?token=1">', hdrs="Content-Type: application/json\n")) == {}  # not HTML
+
+
+def test_credentials_over_http():
+    r = creds('<form method="post" action="/l"><input type="password"></form>', url="http://h:80/", over_http=True,
+              hdrs="Content-Type: text/html\nWWW-Authenticate: Basic realm=x\n")
+    assert statuses(r) == {"http.credentials.form": ca.FAIL, "http.credentials.basic": ca.FAIL}
+
+
+def test_credentials_wired_into_check_http(monkeypatch):
+    _fake_http(monkeypatch, https=(200, "Content-Type: text/html\n", '<a href="/x?api_key=1">'),
+               plain=(200, "Content-Type: text/html\n", '<form action="/l"><input type="password"></form>'))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 80, None, False)
+    s = statuses(r)
+    assert s["http.credentials.url"] == ca.WARN and s["http.credentials.form"] == ca.FAIL
+    assert s["http.redirect"] == ca.FAIL
+
+
+# ---------------- H3a: JWT decode-only ----------------
+def b64j(d):
+    return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+
+
+def jwt(header, payload, sig="c2lnbmF0dXJlLXZhbHVl"):
+    return f"{b64j(header)}.{b64j(payload)}.{sig}"
+
+
+GOOD_CLAIMS = {"sub": "1", "aud": "api", "iat": 1_700_000_000, "exp": 1_700_000_900}
+
+
+def jwt_findings(token, where="response body"):
+    r = ca.TargetResult("site", "x")
+    ca.analyze_jwt(r, token, where, NOW)
+    return r
+
+
+def test_jwt_clean_es256_is_info_only():
+    r = jwt_findings(jwt({"alg": "ES256", "typ": "JWT"}, GOOD_CLAIMS))
+    assert statuses(r) == {"jwt.found": ca.INFO}
+
+
+@pytest.mark.parametrize("header,payload,check,status", [
+    ({"alg": "none"}, GOOD_CLAIMS, "jwt.alg_none", ca.FAIL),
+    ({"alg": "HS256"}, GOOD_CLAIMS, "jwt.alg", ca.INFO),
+    ({"alg": "RS256", "jku": "https://evil/k"}, GOOD_CLAIMS, "jwt.key_header", ca.WARN),
+    ({"alg": "RS256", "kid": "../../dev/null"}, GOOD_CLAIMS, "jwt.kid", ca.WARN),
+    ({"alg": "RS256", "kid": "x' UNION SELECT 1--"}, GOOD_CLAIMS, "jwt.kid", ca.WARN),
+    ({"alg": "RS256"}, {"sub": "1", "aud": "a"}, "jwt.exp", ca.WARN),
+    ({"alg": "RS256"}, {**GOOD_CLAIMS, "exp": 1_700_000_000 + 30 * 86400}, "jwt.lifetime", ca.INFO),
+    ({"alg": "RS256"}, {"sub": "1", "iat": 1, "exp": 900}, "jwt.aud", ca.INFO),
+    ({"alg": "RS256"}, {**GOOD_CLAIMS, "email": "a@b.c"}, "jwt.pii", ca.INFO),
+])
+def test_jwt_flags(header, payload, check, status):
+    assert statuses(jwt_findings(jwt(header, payload))).get(check) == status
+
+
+def test_jwt_kid_plain_is_fine():
+    assert "jwt.kid" not in statuses(jwt_findings(jwt({"alg": "RS256", "kid": "2024-key_1"}, GOOD_CLAIMS)))
+
+
+def test_jwt_signature_redacted_and_in_url():
+    t = jwt({"alg": "ES256"}, GOOD_CLAIMS)
+    r = jwt_findings(t, "URL in page")
+    assert statuses(r)["jwt.in_url"] == ca.WARN
+    assert all(t not in f.detail and "c2lnbmF0dXJl" not in f.detail for f in r.findings)
+
+
+def test_jwe():
+    hdr = b64j({"alg": "RSA1_5", "enc": "A128GCM", "zip": "DEF"})
+    r = jwt_findings(f"{hdr}.ZW5jcnlwdGVka2V5.aXY.Y2lwaGVy.dGFn")
+    s = [f.status for f in r.findings if f.check == "jwt.jwe"]
+    assert s == [ca.WARN, ca.WARN] and statuses(r)["jwt.found"] == ca.INFO
+
+
+def test_find_jwts_sources_and_dedupe(monkeypatch):
+    t = jwt({"alg": "ES256"}, GOOD_CLAIMS)
+    body = f'<script>var a="{t}"; var b="{t}"; var c="eyJnot.a.jwt"</script>'
+    _fake_http(monkeypatch, https=(200, f"Content-Type: text/html\nSet-Cookie: id={t}; Secure; HttpOnly\n", body))
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    found = [f for f in r.findings if f.check == "jwt.found"]
+    assert len(found) == 1 and "cookie id" in found[0].detail
+
+
+def test_jwt_garbage_header_ignored():
+    assert jwt_findings("eyJxxxxxxxx.eyJyyyyyyyy.zzz").findings == []
+
+
+# ---------------- H4: OIDC discovery and JWKS ----------------
+def rsa_jwk(bits, kid, **extra):
+    n = rsa.generate_private_key(65537, bits).public_key().public_numbers().n
+    return {"kty": "RSA", "kid": kid, "e": "AQAB",
+            "n": base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big")).rstrip(b"=").decode(), **extra}
+
+
+RSA2048_JWK = rsa_jwk(2048, "a")
+
+
+def oidc_run(monkeypatch, conf, jwks=None, jwks_path="/jwks"):
+    paths = {ca.OIDC_PATH: (200, "Content-Type: application/json\n", json.dumps(conf))}
+    if jwks is not None:
+        paths[jwks_path] = (200, "Content-Type: application/json\n", json.dumps(jwks))
+    _fake_http(monkeypatch, https=(200, ""), paths=paths)
+    r = ca.TargetResult("site", "x")
+    ca.check_oidc(r, "h", 443, None)
+    return r
+
+
+def test_oidc_clean(monkeypatch):
+    r = oidc_run(monkeypatch, {"issuer": "https://h", "jwks_uri": "https://h/jwks",
+                               "id_token_signing_alg_values_supported": ["RS256"]}, {"keys": [RSA2048_JWK]})
+    assert statuses(r) == {"oidc.discovery": ca.PASS, "oidc.jwks": ca.PASS}
+
+
+def test_oidc_absent_is_silent(monkeypatch):
+    _fake_http(monkeypatch, https=(200, ""))
+    r = ca.TargetResult("site", "x")
+    ca.check_oidc(r, "h", 443, None)
+    assert r.findings == []
+
+
+def test_oidc_bad_algs(monkeypatch):
+    r = oidc_run(monkeypatch, {"id_token_signing_alg_values_supported": ["RS256", "none"],
+                               "id_token_encryption_alg_values_supported": ["RSA1_5", "RSA-OAEP"]})
+    assert statuses(r) == {"oidc.alg_none": ca.FAIL, "oidc.rsa1_5": ca.WARN}
+
+
+def test_jwks_private_small_and_duplicate(monkeypatch):
+    keys = [rsa_jwk(1024, "old"), {**RSA2048_JWK, "d": "secret", "p": "x"}, {"kty": "oct", "kid": "old", "k": "c2Vj"}]
+    r = oidc_run(monkeypatch, {"jwks_uri": "https://h:443/jwks"}, {"keys": keys})
+    s = statuses(r)
+    assert s["oidc.jwks_private"] == ca.FAIL and s["oidc.jwks_rsa"] == ca.FAIL and s["oidc.jwks_kid"] == ca.WARN
+    d = next(f.detail for f in r.findings if f.check == "oidc.jwks_private")
+    assert "kid a: d, p" in d and "kid old: k" in d and "secret" not in d
+    assert "1024 bits" in next(f.detail for f in r.findings if f.check == "oidc.jwks_rsa")
+
+
+def test_jwks_other_origin_not_fetched(monkeypatch):
+    for uri in ("https://idp.example/jwks", "http://h/jwks", "https://h:8443/jwks"):
+        r = oidc_run(monkeypatch, {"jwks_uri": uri}, {"keys": [RSA2048_JWK]})
+        asked = []
+        fake = ca._http
+        monkeypatch.setattr(ca, "_http", lambda h, p, path="/", **k: asked.append(path) or fake(h, p, path, **k))
+        r = ca.TargetResult("site", "x")
+        ca.check_oidc(r, "h", 443, None)
+        assert asked == [ca.OIDC_PATH], uri
+        assert statuses(r)["oidc.jwks"] == ca.INFO and "another origin" in r.findings[-1].detail
+
+
+def test_jwks_not_json(monkeypatch):
+    paths = {ca.OIDC_PATH: (200, "", json.dumps({"jwks_uri": "https://h/jwks"})), "/jwks": (200, "", "<html>")}
+    _fake_http(monkeypatch, https=(200, ""), paths=paths)
+    r = ca.TargetResult("site", "x")
+    ca.check_oidc(r, "h", 443, None)
+    assert statuses(r)["oidc.jwks"] == ca.INCONCLUSIVE
+
+
+def test_oidc_wired_into_check_http(monkeypatch):
+    paths = {ca.OIDC_PATH: (200, "", json.dumps({"id_token_signing_alg_values_supported": ["none"]}))}
+    _fake_http(monkeypatch, https=(200, ""), paths=paths)
+    r = ca.TargetResult("site", "x")
+    ca.check_http(r, "h", 443, 0, None, False)
+    assert statuses(r)["oidc.alg_none"] == ca.FAIL
