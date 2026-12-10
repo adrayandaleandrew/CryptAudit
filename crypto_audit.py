@@ -79,8 +79,20 @@ REFS: dict[str, list[str]] = {
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
     "http.redirect":  ["CWE-319", "WSTG-CRYP-03"],
     "cookie":         ["WSTG-SESS-02"],
-    "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1"],
-    "apk.nsc":        ["MASVS-NETWORK-2"],
+    "apk.cleartext":  ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
+    "apk.nsc":        ["MASVS-NETWORK-1"],
+    "apk.cleartext.legacy": ["CWE-319", "MASVS-NETWORK-1"],
+    "nsc":            ["MASVS-NETWORK-1"],
+    "nsc.cleartext_domains": ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
+    "nsc.user_ca":    ["CWE-295", "MASVS-NETWORK-1", "MASTG-TEST-0286"],
+    "nsc.user_ca_default": ["CWE-295", "MASVS-NETWORK-1", "MASTG-TEST-0285"],
+    "nsc.legacy_devices": ["MASVS-NETWORK-1", "MASTG-TEST-0285"],
+    "nsc.override_pins": ["CWE-295", "MASVS-NETWORK-2"],
+    "nsc.debug_overrides": ["CWE-489", "MASVS-NETWORK-1"],
+    "nsc.pinning":    ["MASVS-NETWORK-2", "MASTG-TEST-0242"],
+    "nsc.pin_expired": ["MASVS-NETWORK-2", "MASTG-TEST-0243"],
+    "nsc.pin_backup": ["MASVS-NETWORK-2"],
+    "nsc.anchor":     ["CWE-295", "MASVS-NETWORK-1"],
     "apk.debuggable": ["CWE-489"],
     "apk.allowBackup": ["MASVS-STORAGE-2"],
     "ios.ats":        ["CWE-319", "MASVS-NETWORK-1"],
@@ -1006,7 +1018,208 @@ def _zip_blobs(z: zipfile.ZipFile, pred, res: TargetResult | None = None) -> dic
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
-def audit_apk(path):
+def _kids(el, tag):
+    return [c for c in el if c.tag == tag]  # skips lxml comments / processing instructions
+
+
+def _domains(dc) -> list[str]:
+    return [(d.text or "").strip() + ("/*" if d.get("includeSubdomains") == "true" else "")
+            for d in _kids(dc, "domain")]
+
+
+def _walk_domain_configs(el, parent_cleartext=None, parent_label=""):
+    """Yield (element, label, effective domain-level cleartext) for nested domain-configs."""
+    for dc in _kids(el, "domain-config"):
+        ct = dc.get("cleartextTrafficPermitted", parent_cleartext)
+        label = ", ".join(_domains(dc)) or parent_label or "?"
+        yield dc, label, ct
+        yield from _walk_domain_configs(dc, ct, label)
+
+
+def _anchor_findings(res, data: bytes | None, src: str, where: str, today: dt.date):
+    if data is None:
+        res.add("nsc.anchor", INFO, f"Custom trust anchor {src} in {where} (resource not resolved)",
+                "Review which CA this trusts.")
+        return
+    try:
+        certs = (x509.load_pem_x509_certificates(data) if b"-----BEGIN" in data
+                 else [x509.load_der_x509_certificate(data)])
+    except ValueError as e:
+        res.add("nsc.anchor", INCONCLUSIVE, f"Custom trust anchor {src} in {where} could not be parsed: {e}")
+        return
+    for c in certs:
+        subj = c.subject.rfc4514_string() or "(empty subject)"
+        key = c.public_key()
+        weak = isinstance(key, rsa.RSAPublicKey) and key.key_size < 2048
+        expired = c.not_valid_after_utc.date() < today
+        st = WARN if (weak or expired) else INFO
+        res.add("nsc.anchor", st,
+                f"Custom trust anchor in {where}: {subj}, expires {c.not_valid_after_utc:%Y-%m-%d}"
+                + (" (EXPIRED)" if expired else "") + (f", RSA {key.key_size}-bit" if weak else ""),
+                "Replace the anchor (expired anchors silently break or disable validation)." if expired
+                else "Use a 2048-bit or stronger CA key." if weak else "Confirm this CA is intended in release builds.")
+
+
+def analyze_nsc(res, root, *, target_sdk: int, min_sdk: int, debuggable: bool,
+                today: dt.date | None = None, read_anchor=lambda src: None, where="NSC"):
+    """Grade a parsed Network Security Config (M1). `root`: ElementTree/lxml element.
+
+    read_anchor(src) returns the bytes of a raw-resource trust anchor ("@7F..."
+    or "@raw/name") or None if it cannot be resolved.
+    """
+    today = today or dt.date.today()
+    base = (_kids(root, "base-config") or [None])[0]
+    debug = (_kids(root, "debug-overrides") or [None])[0]
+    dcs = list(_walk_domain_configs(root))
+    configs = ([(base, "base-config")] if base is not None else []) + [(dc, f"domain-config({lbl})")
+                                                                      for dc, lbl, _ in dcs]
+
+    # (a) cleartext: base-config (explicit or the targetSdk default), then per-domain overrides
+    default_ct = "false" if target_sdk >= 28 else "true"
+    base_ct = base.get("cleartextTrafficPermitted") if base is not None else None
+    if (base_ct or default_ct) == "true":
+        why = "base-config cleartextTrafficPermitted=true" if base_ct else f"default for targetSdk {target_sdk} < 28"
+        res.add("apk.cleartext", FAIL, f"{where}: cleartext HTTP allowed for all domains ({why})",
+                "Set <base-config cleartextTrafficPermitted=\"false\">.")
+    else:
+        res.add("apk.cleartext", PASS, f"{where}: cleartext disabled in base-config"
+                + ("" if base_ct else f" (default for targetSdk {target_sdk})"))
+    ct_domains = [lbl for _, lbl, ct in dcs if ct == "true"]
+    if ct_domains:
+        res.add("nsc.cleartext_domains", WARN, f"Cleartext HTTP permitted for: {', '.join(ct_domains)}",
+                "Remove cleartextTrafficPermitted=\"true\" unless the host is local-only and has no sensitive data.")
+
+    # (b) user CAs and (j) raw anchors; (d) overridePins - outside debug-overrides
+    user_where, override_where = [], []
+    for el, label in configs:
+        for ta in _kids(el, "trust-anchors"):
+            for cert in _kids(ta, "certificates"):
+                src = cert.get("src", "")
+                if src == "user":
+                    user_where.append(label)
+                elif src != "system":
+                    _anchor_findings(res, read_anchor(src), src, label, today)
+                if cert.get("overridePins") == "true":
+                    override_where.append(f"{label} src={src}")
+    if user_where:
+        res.add("nsc.user_ca", FAIL, f"User-installed CAs trusted in {', '.join(user_where)}",
+                "Remove <certificates src=\"user\"/> (keep it only inside <debug-overrides>).")
+    if override_where:
+        res.add("nsc.override_pins", FAIL, f"overridePins=\"true\" bypasses pinning: {', '.join(override_where)}",
+                "Remove overridePins outside <debug-overrides>.")
+    has_base_anchors = base is not None and bool(_kids(base, "trust-anchors"))
+    if target_sdk <= 23 and not has_base_anchors:
+        res.add("nsc.user_ca_default", WARN, f"targetSdk {target_sdk} <= 23 without base-config trust anchors: "
+                "user-installed CAs are trusted by default",
+                "Target SDK 24+ or declare <base-config><trust-anchors><certificates src=\"system\"/>.")
+
+    # (e) debug-overrides
+    if debug is not None:
+        srcs = [c.get("src", "?") for ta in _kids(debug, "trust-anchors") for c in _kids(ta, "certificates")]
+        if debuggable:
+            res.add("nsc.debug_overrides", FAIL, f"debug-overrides active (app is debuggable): trusts {srcs or 'nothing extra'} "
+                    "and bypasses pinning for them", "Ship release builds with debuggable=false.")
+        else:
+            res.add("nsc.debug_overrides", INFO, f"debug-overrides present (trusts {srcs or 'nothing extra'}); "
+                    "ignored because the app is not debuggable")
+
+    # (f)/(g) pinning
+    pinned = []
+    for dc, lbl, _ in dcs:
+        for ps in _kids(dc, "pin-set"):
+            pinned.append(lbl)
+            exp = ps.get("expiration")
+            try:
+                exp_d = dt.date.fromisoformat(exp) if exp else None
+            except ValueError:
+                exp_d = None
+                res.add("nsc.pin_expired", INCONCLUSIVE, f"Unreadable pin-set expiration {exp!r} for {lbl}")
+            if exp_d and exp_d < today:
+                res.add("nsc.pin_expired", WARN, f"pin-set for {lbl} expired {exp}: pinning is disabled",
+                        "Update the pins and expiration date, or remove the expiration.")
+            n = len(_kids(ps, "pin"))
+            if n < 2:
+                res.add("nsc.pin_backup", INFO, f"pin-set for {lbl} has {n} pin(s) and no backup pin",
+                        "Add a backup pin (e.g. a second key or the issuing CA) to survive key rotation.")
+    if pinned:
+        res.add("nsc.pinning", PASS, f"Certificate pinning configured for: {', '.join(pinned)}")
+    else:
+        res.add("nsc.pinning", INFO, "No certificate pinning in the NSC (optional; MASVS-NETWORK-2)",
+                "Consider pinning your own API domains, with a backup pin.")
+
+    # (h) Certificate Transparency, (i) ECH
+    if target_sdk >= 37:
+        off = [label for el, label in configs for c in _kids(el, "certificateTransparency")
+               if c.get("enabled") == "false"]
+        if off:
+            res.add("nsc.ct", WARN, f"Certificate Transparency disabled in {', '.join(off)} (on by default at API 37+)",
+                    "Remove <certificateTransparency enabled=\"false\">.")
+    ech_off = [label for el, label in configs for c in _kids(el, "domainEncryption") if c.get("mode") == "disabled"]
+    if ech_off:
+        res.add("nsc.ech", INFO, f"Encrypted Client Hello disabled in {', '.join(ech_off)}")
+
+
+def _resolve_res(apk, ref: str | None) -> str | None:
+    """Resolve "@7F120001" to a file path in the APK via resources.arsc (androguard)."""
+    if not ref or not ref.startswith("@"):
+        return None
+    try:
+        rid = int(ref[1:], 16)
+        for _, value in apk.get_android_resources().get_resolved_res_configs(rid):
+            if isinstance(value, str) and value.startswith("res/"):
+                return value
+    except Exception:  # androguard raises assorted errors on odd resource tables
+        return None
+    return None
+
+
+def _parse_axml(data: bytes):
+    """Compiled (binary) Android XML -> element tree (androguard)."""
+    try:
+        from androguard.core.axml import AXMLPrinter  # androguard >= 4
+    except ImportError:
+        from androguard.core.bytecodes.axml import AXMLPrinter  # androguard 3.x
+    return AXMLPrinter(data).get_xml_obj()
+
+
+def check_nsc(res, apk, z: zipfile.ZipFile, nsc_attr, *, target_sdk, min_sdk, debuggable, today):
+    if min_sdk and min_sdk <= 23:
+        res.add("nsc.legacy_devices", INFO, f"minSdk {min_sdk}: on Android 6.0 and lower the NSC is not supported, "
+                "so user-installed CAs are trusted and cleartext follows the manifest",
+                "Raise minSdk to 24+ if those devices handle sensitive data.")
+    if not nsc_attr:
+        res.add("apk.nsc", INFO, f"No Network Security Config referenced; platform defaults for targetSdk {target_sdk} apply",
+                "Consider an NSC with cleartext disabled and pinning for your own API domains.")
+        if target_sdk <= 23:
+            res.add("nsc.user_ca_default", WARN, f"targetSdk {target_sdk} <= 23 without an NSC: "
+                    "user-installed CAs are trusted by default", "Target SDK 24+ or add an NSC.")
+        return
+    path = _resolve_res(apk, nsc_attr)
+    if path is None and nsc_attr.startswith("@xml/"):
+        path = f"res/xml/{nsc_attr[5:]}.xml"
+    try:
+        root = _parse_axml(z.read(path))
+        if root is None or root.tag != "network-security-config":
+            raise ValueError(f"root element is {getattr(root, 'tag', None)!r}")
+    except Exception as e:
+        res.add("apk.nsc", INCONCLUSIVE, f"Network Security Config {nsc_attr} ({path or 'unresolved'}) "
+                f"could not be read: {e}", "Inspect it manually (apktool d).")
+        return
+    res.add("apk.nsc", PASS, f"Network Security Config {path} parsed (referenced as {nsc_attr})")
+
+    def read_anchor(src):
+        p = _resolve_res(apk, src) or (f"res/raw/{src[5:]}" if src.startswith("@raw/") else None)
+        try:
+            return z.read(p) if p else None
+        except KeyError:
+            return None
+
+    analyze_nsc(res, root, target_sdk=target_sdk, min_sdk=min_sdk, debuggable=debuggable,
+                today=today, read_anchor=read_anchor, where=path)
+
+
+def audit_apk(path, profile=None):
+    p = profile or BASELINE
     res = TargetResult("apk", path)
     try:
         z = zipfile.ZipFile(path)
@@ -1022,25 +1235,37 @@ def audit_apk(path):
                 from androguard.core.bytecodes.apk import APK  # androguard 3.x
             except ImportError:
                 APK = None
-        nsc_attr = None
+        apk = None
         if APK is None:
             res.add("apk.manifest", SKIP, "androguard not installed; manifest checks skipped",
                     "pip install androguard")
+            if "res/xml/network_security_config.xml" in names:
+                res.add("apk.nsc", SKIP, "Network Security Config present but not parsed (needs androguard)",
+                        "pip install androguard")
         else:
             try:
                 apk = APK(path)
-                nsc_attr = analyze_manifest(res, apk.get_android_manifest_xml(), apk.get_target_sdk_version())
+                manifest = apk.get_android_manifest_xml()
+                tsdk = int(apk.get_target_sdk_version() or 0)
+                msdk = int(apk.get_min_sdk_version() or 0)
+                nsc_attr = analyze_manifest(res, manifest, tsdk)
             except Exception as e:
+                apk = None
                 res.add("apk.manifest", INCONCLUSIVE, f"Manifest parse failed, manifest checks not run: {e}",
                         "Check the APK with a newer androguard, or inspect the manifest manually.")
-        nsc_file = "res/xml/network_security_config.xml" in names
-        if nsc_attr or nsc_file:
-            res.add("apk.nsc", PASS, "Network Security Config present"
-                    + (f" (android:networkSecurityConfig={nsc_attr})" if nsc_attr else "")
-                    + "; review its <pin-set> and cleartextTrafficPermitted rules (they override the manifest)")
-        else:
-            res.add("apk.nsc", INFO, "No Network Security Config found (no certificate pinning configured)",
-                    "Consider a Network Security Config with pinning for your own API domains.")
+                res.add("apk.nsc", INCONCLUSIVE, "Network Security Config not checked (manifest unreadable)")
+        if apk is not None:
+            manifest_ct = [f for f in res.findings if f.check == "apk.cleartext"]
+            debuggable = any(f.check == "apk.debuggable" and f.status == FAIL for f in res.findings)
+            check_nsc(res, apk, z, nsc_attr, target_sdk=tsdk, min_sdk=msdk, debuggable=debuggable,
+                      today=p.now.date())
+            if sum(f.check == "apk.cleartext" for f in res.findings) > 1:
+                # The NSC overrides usesCleartextTraffic on API 24+; the manifest only matters below that.
+                for f in manifest_ct:
+                    res.findings.remove(f)
+                    if msdk and msdk < 24:
+                        res.findings.append(Finding("apk.cleartext.legacy", f.status,
+                                                    f"Android < 7.0 devices (NSC ignored): {f.detail}", f.fix))
         blobs = _zip_blobs(z, lambda n: n.endswith(SCAN_EXT) and not n.startswith("META-INF/"), res)
     findings = scan_bytes(blobs)
     calls, parsed, failed = [], 0, []
@@ -1255,7 +1480,7 @@ def main(argv=None):
         if kind == "site":
             results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile))
         elif kind == "apk":
-            results.append(audit_apk(t))
+            results.append(audit_apk(t, profile))
         else:
             results.append(audit_ipa(t))
 

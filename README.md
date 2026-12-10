@@ -92,7 +92,13 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 ### Android (`--apk`)
 
 - **Manifest** (needs androguard): `usesCleartextTraffic` (taking targetSdk < 28 defaults into account), `debuggable` and `allowBackup`
-- **Network Security Config:** whether one is present, which suggests certificate pinning or cleartext rules to review
+- **Network Security Config** (needs androguard): the file referenced by `android:networkSecurityConfig` is resolved through `resources.arsc` (works with obfuscated resource names) and graded:
+  - cleartext in `base-config` (explicit or the targetSdk < 28 default) is FAIL; per-domain cleartext is WARN with the domains listed. On API 24+ the NSC overrides the manifest's `usesCleartextTraffic`; with minSdk < 24 the manifest result is kept as `apk.cleartext.legacy`
+  - `<certificates src="user">` or `overridePins="true"` outside `debug-overrides` is FAIL; `debug-overrides` is FAIL in a debuggable build, INFO otherwise
+  - targetSdk <= 23 without base trust anchors (user CAs trusted by default) is WARN; minSdk <= 23 is INFO (old devices ignore the NSC)
+  - expired `pin-set` is WARN, a single pin with no backup is INFO, no pinning at all is INFO
+  - custom `@raw/` trust anchors are parsed: subject and expiry (INFO), expired or RSA < 2048 (WARN)
+  - Certificate Transparency disabled at targetSdk >= 37 is WARN; ECH disabled is INFO
 - **Cipher calls:** every `Cipher.getInstance(...)` call site in the dex bytecode, with its transformation string resolved when it is a constant. `"AES"` with no mode (ECB by default) and `*/ECB/*` are FAIL, DES/3DES/RC4/Blowfish and textbook RSA (`NoPadding`) are FAIL, RSA PKCS#1 v1.5 is WARN, CBC/CTR is INFO, GCM/CCM/ChaCha20-Poly1305/RSA-OAEP is PASS. Arguments built at runtime are listed as unresolved (INFO) with their call sites. Stdlib only; no androguard needed.
 - **Code and resources:** a string scan of `.dex`, `.so` and config files (see below)
 

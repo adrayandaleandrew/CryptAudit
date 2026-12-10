@@ -15,13 +15,13 @@ implemented **and** has tests, then update the progress table.
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
-| 1 | Free passive wins | none | 2 / 16 |
+| 1 | Free passive wins | none | 3 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **7 / 79** |
+| **Total** | | | **8 / 79** |
 
 ---
 
@@ -42,7 +42,8 @@ Makes every later check cheaper and safer to add.
 - [x] ⭐ **M5** FairPlay detection: `cryptid != 0` in `LC_ENCRYPTION_INFO(_64)` → report "binary encrypted, scan unreliable" instead of a false clean · passive · FP Low · Pri High
 - [x] ⭐ **M3** Resolve `Cipher.getInstance` arguments (androguard xrefs): bare `AES`/`/ECB/` FAIL, `RSA/ECB/PKCS1Padding` WARN, `/GCM/NoPadding` PASS; replaces the bare "AES" string rule · passive · FP Low · Pri High
   - Done with a stdlib dex bytecode walker (const-string → invoke-static, straight-line per method) instead of androguard; call sites match androguard's xrefs on the dev APK (14/14). Inter-procedural args stay "unresolved".
-- [ ] ⭐ **M1** Full Network Security Config parse: cleartext (base/per-domain), user CAs outside debug-overrides, minSdk ≤23 default trust, `overridePins`, expired/single pins, CT and ECH settings · passive · FP Low · Pri High
+- [x] ⭐ **M1** Full Network Security Config parse: cleartext (base/per-domain), user CAs outside debug-overrides, minSdk ≤23 default trust, `overridePins`, expired/single pins, CT and ECH settings · passive · FP Low · Pri High
+  - The user-CA default depends on **targetSdk** ≤23 (Android docs), not minSdk as the report says; minSdk ≤23 is reported separately (old devices ignore the NSC). The compiled-AXML decode path is not yet exercised on a real APK with an NSC: run one through before relying on it.
 - [ ] **M6** APK signing: v1-only with minSdk ≤25 (Janus), signer RSA <2048, SHA1/MD5 signature, Android debug cert · passive · FP Low · Pri High
 - [ ] **M11** Run ATS check on every `Frameworks/*` and `PlugIns/*.appex` Info.plist; `NSPinnedDomains` · passive · FP Low · Pri Med
 - [ ] **M15** Container handling: AAB, split APKs, `.apks`/`.xapk`, nested iOS bundles · passive · Pri Med
@@ -147,6 +148,7 @@ From the research report; confirm against primary sources before turning into ru
 - [ ] DNSSEC RSA key-size thresholds, NSEC3 parameters (RFC 9276), PBKDF2 iteration guidance
 - [ ] API names: `SSLSocket.get_unverified_chain`, androguard 4.x, LIEF; hstspreload `preloadable` endpoint
 - [ ] CVE IDs (Ticketbleed, Opossum) and WSTG/CWE mappings
+- [ ] MASTG-TEST IDs used for NSC (0235, 0242, 0243, 0285, 0286)
 - [ ] MASVS v2 control IDs used in `REFS` (NETWORK-1/2, CRYPTO-1/2, STORAGE-2); add MASWE IDs once checked
 - [ ] Licenses marked "confirm" in the report's dependency table; license of the vendored `profiles/mozilla_guidelines_v6.json`
 - [ ] TLS 1.3 absence → FAIL from 2030-01-02 under `nist` (date in the report, source not confirmed; not encoded yet)
