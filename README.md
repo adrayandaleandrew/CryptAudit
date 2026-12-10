@@ -117,6 +117,16 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
   - **WARN:** a preloaded domain whose header no longer meets the requirements, so it may be dropped.
 - **Cipher preconditions:** suites enabling RSA key exchange (ROBOT), static (EC)DH (Raccoon) and 64-bit block ciphers (Sweet32) are named (INFO). These are preconditions, not tests for the attacks
 
+- **Page content** (the fetched page, up to 15 first-party scripts and their source maps; third-party scripts are never fetched):
+  - **Secrets in JavaScript:** provider-format keys (AWS, Stripe secret, GitHub, Slack, OpenAI, Anthropic, private keys) FAIL; keys public by design (Google `AIza`, Stripe `pk_live`, Sentry DSN) INFO; generic high-entropy values under key/secret/password names WARN. Values are shown only redacted.
+  - **Client-side crypto:** literal CryptoJS/WebCrypto keys, literal IVs, ECB, DES/3DES/RC4 WARN; `Math.random()` near token-like names and MD5/SHA-1 over passwords INFO.
+  - **Source maps:** public `.map` files with full source WARN (INFO without source); their contents are scanned for secrets.
+  - **JWTs** in scripts and source maps are analysed like those in cookies and bodies.
+  - **Mixed content:** http scripts, frames and stylesheets WARN; http images and media INFO. Third-party scripts without Subresource Integrity INFO.
+  - **Cache-Control:** a response setting a session cookie that is marked cacheable WARN; one merely lacking `no-store` INFO.
+  - **Hash disclosure:** bcrypt/Argon2 hashes WARN; hex digests next to a password name INFO; unencrypted ASP.NET ViewState INFO.
+  - **Password fields** (NIST SP 800-63B): `maxlength` below 64 WARN; `autocomplete=off` or blocked paste INFO.
+
 ### DNS (`--dns`)
 
 - **DNSSEC:**
