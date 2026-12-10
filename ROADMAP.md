@@ -16,12 +16,12 @@ implemented **and** has tests, then update the progress table.
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
 | 1 | Free passive wins | none | 16 / 16 |
-| 2 | Raw TLS engine | none | 0 / 12 |
+| 2 | Raw TLS engine | none | 6 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **21 / 79** |
+| **Total** | | | **27 / 79** |
 
 ---
 
@@ -75,15 +75,17 @@ Makes every later check cheaper and safer to add.
 
 ## Phase 2: Raw TLS engine (hand-built ClientHello + ServerHello parser, ~200–300 lines)
 
-- [ ] **E1** ClientHello builder / ServerHello + extension parser (`struct`), with tests against local servers · enabler · Pri High
-- [ ] **T7** SSLv3 / SSLv2 accepted (POODLE, DROWN) · passive · FP Low · Pri High
+- [x] **E1** ClientHello builder / ServerHello + extension parser (`struct`), with tests against local servers · enabler · Pri High
+  - Sends only well-formed hellos. HRR is requested with an empty `key_share` list (RFC 8446 4.2.8); a share for a group not offered is rejected with `illegal_parameter`.
+- [x] **T7** SSLv3 / SSLv2 accepted (POODLE, DROWN) · passive · FP Low · Pri High
 - [ ] **T8** DHE parameter size and well-known primes (Logjam, <2048) · passive · FP Low · Pri High
 - [ ] **T9** Named-group + post-quantum enumeration and preference (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, obsolete Kyber draft 0x6399) · passive · FP Low · Pri High
-- [ ] **T11** TLS compression (CRIME) · passive · Pri Med
-- [ ] **T12** Secure renegotiation (`renegotiation_info`) · passive · Pri Med
-- [ ] **T13** Extended Master Secret · passive · Pri Med
+- [x] **T11** TLS compression (CRIME) · passive · Pri Med
+- [x] **T12** Secure renegotiation (`renegotiation_info`) · passive · Pri Med
+- [x] **T13** Extended Master Secret · passive · Pri Med
 - [ ] **T14** Session resumption, ticket lifetime and key rotation · passive · FP Med · Pri Med
-- [ ] **T16** Heartbeat extension advertised (Heartbleed precondition) · passive · Pri Low–Med
+- [x] **T16** Heartbeat extension advertised (Heartbleed precondition) · passive · Pri Low–Med
+  - T11–T13 and T16 come from one TLS 1.2 hello (compression `[1,0]`, heartbeat offered); SKIP on TLS 1.3-only servers. Missing `renegotiation_info` is WARN, not SSL Labs' F: insecure renegotiation is only exploitable if the server renegotiates, which a passive probe cannot see.
 - [ ] **T17** TLS 1.3 suites, fallback SCSV, server preference, GREASE tolerance · passive · Pri Low
 - [ ] **T21** Mozilla / TLSRef profile compliance summary (uses X1) · passive · Pri Med–High
 - [ ] **X3** CBOM export (CycloneDX 1.6 `cryptographic-asset`), `--cbom FILE`; PCI DSS 12.3.3 evidence · Pri Med–High

@@ -88,6 +88,8 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 - **Chain as served** (Python 3.13+, SKIP otherwise): leaf-only or missing intermediate (WARN; breaks curl, Java and mobile clients even when browsers recover), wrong order (WARN), expired intermediate (WARN), root included or unrelated extra certificates (INFO)
 - **CA distrust:** chains to a root a browser has distrusted, from `profiles/ca_distrust.json` (Chrome: Entrust/AffirmTrust after 2024-11-11, Chunghwa Telecom/NetLock after 2025-07-31, by earliest SCT). FAIL when this certificate is affected, WARN when it predates the cutoff (renewals will not be trusted), INCONCLUSIVE when there are no embedded SCTs to check
 - **Protocols:** TLS 1.0 and 1.1 accepted (FAIL), and TLS 1.3 missing (WARN)
+- **Legacy SSL** (hand-built hellos, since OpenSSL 3 cannot offer these): SSLv2 accepted (FAIL, DROWN) and SSLv3 accepted (FAIL, POODLE)
+- **TLS 1.2 handshake features** (one raw TLS 1.2 hello; SKIP on TLS 1.3-only servers): compression accepted (FAIL, CRIME), no secure renegotiation `renegotiation_info` (WARN), no Extended Master Secret (WARN), heartbeat extension enabled (INFO, Heartbleed precondition; the bug itself is never tested)
 - **Ciphers:** lists every TLS ≤1.2 cipher the server accepts and labels each one as weak (RC4, DES, NULL, EXPORT, anon and so on), without forward secrecy, CBC (non-AEAD), or strong
 - **Post-quantum:** whether hybrid `X25519MLKEM768` key exchange is negotiated (INFO only, because this is a recommendation rather than a vulnerability)
 - **HTTP:** HSTS present with `max-age` ≥ 180 days, `Secure` and `HttpOnly` set on cookies, and plain HTTP redirecting to HTTPS
