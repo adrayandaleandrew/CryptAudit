@@ -31,6 +31,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
 # Probing legacy TLS versions is the point of this tool; silence the stdlib warning.
@@ -83,6 +84,10 @@ REFS: dict[str, list[str]] = {
     "apk.nsc":        ["MASVS-NETWORK-1"],
     "apk.cleartext.legacy": ["CWE-319", "MASVS-NETWORK-1"],
     "nsc":            ["MASVS-NETWORK-1"],
+    "apk.signing.schemes": ["MASTG-TEST-0224"],
+    "apk.signing.janus": ["CWE-347", "MASTG-TEST-0224"],
+    "apk.signing.v1_digest": ["CWE-328", "MASTG-TEST-0224"],
+    "apk.signing.key": ["CWE-326", "MASTG-TEST-0225"],
     "nsc.cleartext_domains": ["CWE-319", "MASVS-NETWORK-1", "MASTG-TEST-0235"],
     "nsc.user_ca":    ["CWE-295", "MASVS-NETWORK-1", "MASTG-TEST-0286"],
     "nsc.user_ca_default": ["CWE-295", "MASVS-NETWORK-1", "MASTG-TEST-0285"],
@@ -1018,6 +1023,192 @@ def _zip_blobs(z: zipfile.ZipFile, pred, res: TargetResult | None = None) -> dic
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
+# --------------------------------------------------------------------------
+# APK signing (M6): v1 JAR signatures and the v2/v3/v3.1 APK Signing Block
+# --------------------------------------------------------------------------
+_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+_BLOCK_IDS = {0x7109871A: "v2", 0xF05368C0: "v3", 0x1B93AD61: "v3.1"}
+_PROOF_OF_ROTATION_ATTR = 0x3BA06F8C
+
+
+def _central_directory_offset(f, size: int) -> int | None:
+    tail_len = min(size, 65536 + 22)
+    f.seek(size - tail_len)
+    tail = f.read(tail_len)
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(tail):
+        return None
+    cd_off = struct.unpack_from("<I", tail, eocd + 16)[0]
+    if cd_off == 0xFFFFFFFF and eocd >= 20 and tail[eocd - 20:eocd - 16] == b"PK\x06\x07":  # zip64
+        z64 = struct.unpack_from("<Q", tail, eocd - 20 + 8)[0]
+        f.seek(z64)
+        rec = f.read(56)
+        if rec[:4] != b"PK\x06\x06":
+            return None
+        cd_off = struct.unpack_from("<Q", rec, 48)[0]
+    return cd_off
+
+
+def apk_signing_blocks(path: str) -> dict[str, bytes]:
+    """{"v2"|"v3"|"v3.1": raw value} from the APK Signing Block; {} if there is none."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        cd_off = _central_directory_offset(f, size)
+        if cd_off is None or cd_off < 32 or cd_off > size:
+            return {}
+        f.seek(cd_off - 24)
+        footer = f.read(24)
+        if footer[8:] != _SIG_BLOCK_MAGIC:
+            return {}
+        block_size = struct.unpack_from("<Q", footer, 0)[0]
+        start = cd_off - block_size - 8
+        if start < 0 or block_size < 24 or block_size > 64 * 1024 * 1024:
+            return {}
+        f.seek(start)
+        block = f.read(block_size + 8)
+    if struct.unpack_from("<Q", block, 0)[0] != block_size:
+        return {}
+    out, p, end = {}, 8, len(block) - 24
+    while p + 12 <= end:
+        n, pid = struct.unpack_from("<QI", block, p)
+        if n < 4 or p + 8 + n > end:
+            break
+        if pid in _BLOCK_IDS:
+            out[_BLOCK_IDS[pid]] = block[p + 12:p + 8 + n]
+        p += 8 + n
+    return out
+
+
+def _lp(buf: bytes, p: int) -> tuple[bytes, int]:
+    n = struct.unpack_from("<I", buf, p)[0]
+    if p + 4 + n > len(buf):
+        raise ValueError("length prefix past end")
+    return buf[p + 4:p + 4 + n], p + 4 + n
+
+
+def _lp_items(buf: bytes):
+    p = 0
+    while p < len(buf):
+        item, p = _lp(buf, p)
+        yield item
+
+
+def parse_v2v3_signers(value: bytes, v3: bool) -> list[dict]:
+    """Signers of a v2 or v3/v3.1 block: certs (x509), sig_algs (ids), attrs (ids)."""
+    signers = []
+    seq, _ = _lp(value, 0)
+    for signer in _lp_items(seq):
+        signed, p = _lp(signer, 0)
+        if v3:
+            p += 8  # minSdk, maxSdk
+        sigs, p = _lp(signer, p)
+        digests, q = _lp(signed, 0)
+        certs_raw, q = _lp(signed, q)
+        if v3:
+            q += 8
+        attrs_raw, q = _lp(signed, q) if q < len(signed) else (b"", q)
+        signers.append({
+            "certs": [x509.load_der_x509_certificate(c) for c in _lp_items(certs_raw)],
+            "sig_algs": [struct.unpack_from("<I", s, 0)[0] for s in _lp_items(sigs)],
+            "attrs": [struct.unpack_from("<I", a, 0)[0] for a in _lp_items(attrs_raw)],
+        })
+    return signers
+
+
+def v1_signers(z: zipfile.ZipFile) -> list[dict]:
+    """JAR (v1) signers: certs from META-INF/*.RSA|DSA|EC, digest algorithms from the .SF."""
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    names = z.namelist()
+    out = []
+    for n in names:
+        up = n.upper()
+        if not (up.startswith("META-INF/") and up.count("/") == 1 and up.endswith((".RSA", ".DSA", ".EC"))):
+            continue
+        sf = n.rsplit(".", 1)[0] + ".SF"
+        sf_name = next((x for x in names if x.upper() == sf.upper()), None)
+        if sf_name is None:
+            continue
+        head = z.read(sf_name).split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0]
+        algs = sorted({m.decode().upper() for m in re.findall(rb"^([A-Za-z0-9-]+?)-Digest(?:-Manifest)?:", head, re.M)})
+        out.append({"certs": pkcs7.load_der_pkcs7_certificates(z.read(n)), "digests": algs, "file": n})
+    return out
+
+
+def analyze_signing(res, schemes: dict[str, list[dict]], min_sdk: int | None):
+    """schemes: {"v1"|"v2"|"v3"|"v3.1": signers}. min_sdk None = unknown (assume old devices)."""
+    present = [k for k in ("v1", "v2", "v3", "v3.1") if schemes.get(k)]
+    if not present:
+        res.add("apk.signing.schemes", WARN, "APK is not signed (no v1 signature or APK Signing Block)",
+                "Audit the signed release artifact.")
+        return
+    modern = any(k in present for k in ("v2", "v3", "v3.1"))
+    res.add("apk.signing.schemes", PASS if modern else WARN, f"Signature schemes: {', '.join(present)}",
+            "" if modern else "Sign with APK Signature Scheme v2 or later (apksigner).")
+    sdk = f"minSdk {min_sdk}" if min_sdk else "minSdk unknown"
+    if not modern:
+        old = not min_sdk or min_sdk <= 25
+        res.add("apk.signing.janus", FAIL if old else WARN,
+                f"v1-only signature ({sdk}): Janus (CVE-2017-13156) lets a DEX be prepended without breaking it"
+                + ("" if old else "; also rejected for targetSdk 30+"),
+                "Sign with v2/v3 (apksigner, the default since Android Gradle Plugin 2.2).")
+    elif "v1" in present and (not min_sdk or min_sdk <= 23):
+        res.add("apk.signing.janus", INFO, f"{sdk}: Android 6.0 and lower verify only the v1 signature, "
+                "so Janus still applies on unpatched devices of that age",
+                "Raise minSdk to 24+ to drop v1 verification.")
+    if "v1" in present and (not modern or not min_sdk or min_sdk <= 23):
+        digests = {d for sg in schemes["v1"] for d in sg.get("digests", [])}
+        if "MD5" in digests:
+            res.add("apk.signing.v1_digest", FAIL, f"v1 signature uses MD5 digests ({', '.join(sorted(digests))})",
+                    "Re-sign with SHA-256 digests (apksigner).")
+        elif "SHA1" in digests and not digests & {"SHA-256", "SHA-384", "SHA-512"}:
+            res.add("apk.signing.v1_digest", WARN, "v1 signature uses only SHA-1 digests",
+                    "Re-sign with SHA-256 digests (apksigner).")
+
+    seen = {}
+    for scheme in present:
+        for sg in schemes[scheme]:
+            for c in sg["certs"][:1]:  # the signer's own certificate comes first
+                seen.setdefault(c.fingerprint(hashes.SHA256()), (c, scheme))
+    for c, scheme in seen.values():
+        subj = c.subject.rfc4514_string()
+        key = c.public_key()
+        if isinstance(key, rsa.RSAPublicKey):
+            kd, weak = f"RSA {key.key_size}-bit", key.key_size < 2048
+        elif isinstance(key, ec.EllipticCurvePublicKey):
+            kd, weak = f"EC {key.curve.name}", key.curve.key_size < 256
+        elif isinstance(key, dsa.DSAPublicKey):
+            kd, weak = f"DSA {key.key_size}-bit", key.key_size < 2048
+        else:
+            kd, weak = type(key).__name__, False
+        res.add("apk.signing.key", FAIL if weak else PASS, f"Signer ({scheme}) {subj}: {kd}",
+                "Rotate to an RSA >= 2048 or EC P-256 signing key (APK Signature Scheme v3 rotation)." if weak else "")
+        if "Android Debug" in subj:
+            res.add("apk.signing.debug_cert", FAIL, f"Signed with the Android debug certificate ({subj})",
+                    "Sign release builds with your release (or Play App Signing) key.")
+        try:
+            h = c.signature_hash_algorithm
+        except Exception:
+            h = None
+        if h is not None and h.name in ("md5", "sha1"):
+            res.add("apk.signing.cert_hash", INFO, f"Signer certificate is self-signed with {h.name.upper()} "
+                    "(Android does not verify this; matters only if the certificate is reused elsewhere)")
+    if "v3.1" in present or any(_PROOF_OF_ROTATION_ATTR in sg.get("attrs", []) for sg in schemes.get("v3", [])):
+        res.add("apk.signing.rotation", INFO, "Signing key rotation lineage present (v3 proof-of-rotation / v3.1)")
+
+
+def check_signing(res, path: str, z: zipfile.ZipFile, min_sdk: int | None):
+    schemes: dict[str, list[dict]] = {}
+    try:
+        schemes["v1"] = v1_signers(z)
+        for name, value in apk_signing_blocks(path).items():
+            schemes[name] = parse_v2v3_signers(value, v3=name != "v2")
+    except (ValueError, struct.error, OSError) as e:
+        res.add("apk.signing", INCONCLUSIVE, f"Could not parse the APK signatures: {e}",
+                "Check with: apksigner verify --print-certs -v app.apk")
+        return
+    analyze_signing(res, schemes, min_sdk)
+
+
 def _kids(el, tag):
     return [c for c in el if c.tag == tag]  # skips lxml comments / processing instructions
 
@@ -1235,7 +1426,7 @@ def audit_apk(path, profile=None):
                 from androguard.core.bytecodes.apk import APK  # androguard 3.x
             except ImportError:
                 APK = None
-        apk = None
+        apk, msdk = None, None
         if APK is None:
             res.add("apk.manifest", SKIP, "androguard not installed; manifest checks skipped",
                     "pip install androguard")
@@ -1266,6 +1457,7 @@ def audit_apk(path, profile=None):
                     if msdk and msdk < 24:
                         res.findings.append(Finding("apk.cleartext.legacy", f.status,
                                                     f"Android < 7.0 devices (NSC ignored): {f.detail}", f.fix))
+        check_signing(res, path, z, msdk if apk is not None else None)
         blobs = _zip_blobs(z, lambda n: n.endswith(SCAN_EXT) and not n.startswith("META-INF/"), res)
     findings = scan_bytes(blobs)
     calls, parsed, failed = [], 0, []

@@ -99,6 +99,7 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
   - expired `pin-set` is WARN, a single pin with no backup is INFO, no pinning at all is INFO
   - custom `@raw/` trust anchors are parsed: subject and expiry (INFO), expired or RSA < 2048 (WARN)
   - Certificate Transparency disabled at targetSdk >= 37 is WARN; ECH disabled is INFO
+- **Signing:** v1 (JAR) signatures and the v2/v3/v3.1 APK Signing Block are parsed directly (no androguard needed). A v1-only signature is FAIL with minSdk <= 25 (Janus, CVE-2017-13156), WARN otherwise; v1 alongside v2+ with minSdk <= 23 is INFO. v1 digests: MD5 is FAIL, SHA-1-only is WARN, when v1 is what devices verify. Signer key RSA/DSA < 2048 or EC < 256 is FAIL; the Android debug certificate is FAIL; a SHA-1/MD5 self-signed signer certificate is INFO (Android does not check it); key rotation (v3 proof-of-rotation or v3.1) is INFO; an unsigned APK is WARN.
 - **Cipher calls:** every `Cipher.getInstance(...)` call site in the dex bytecode, with its transformation string resolved when it is a constant. `"AES"` with no mode (ECB by default) and `*/ECB/*` are FAIL, DES/3DES/RC4/Blowfish and textbook RSA (`NoPadding`) are FAIL, RSA PKCS#1 v1.5 is WARN, CBC/CTR is INFO, GCM/CCM/ChaCha20-Poly1305/RSA-OAEP is PASS. Arguments built at runtime are listed as unresolved (INFO) with their call sites. Stdlib only; no androguard needed.
 - **Code and resources:** a string scan of `.dex`, `.so` and config files (see below)
 

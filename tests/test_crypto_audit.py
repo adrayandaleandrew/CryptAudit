@@ -1836,3 +1836,165 @@ def test_audit_apk_pin_expiry_follows_as_of(tmp_path, monkeypatch):
                                  '<pin digest="SHA-256">B</pin></pin-set></domain-config></network-security-config>')
     assert "nsc.pin_expired" not in statuses(ca.audit_apk(str(p), ca.load_profile("baseline", dt.date(2029, 1, 1))))
     assert statuses(ca.audit_apk(str(p), ca.load_profile("baseline", dt.date(2031, 1, 1))))["nsc.pin_expired"] == ca.WARN
+
+
+# ---------------- M6: APK signing ----------------
+from cryptography.hazmat.primitives.serialization import pkcs7 as _pkcs7
+
+
+def signer_cert(key, cn="Release", h=hashes.SHA256()):
+    n = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    return (x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(key.public_key())
+            .serial_number(7).not_valid_before(NOW - dt.timedelta(days=1))
+            .not_valid_after(NOW + dt.timedelta(days=9000)).sign(key, h))
+
+
+_RSA2048 = rsa.generate_private_key(65537, 2048)
+REL = signer_cert(_RSA2048)
+
+
+def _lpb(b):
+    return struct.pack("<I", len(b)) + b
+
+
+def sig_value(certs, v3=False, attrs=(), alg=0x0103):
+    sdk = struct.pack("<II", 24, 0x7FFFFFFF) if v3 else b""
+    digests = _lpb(_lpb(struct.pack("<I", alg) + _lpb(b"\0" * 32)))
+    certs_b = _lpb(b"".join(_lpb(c.public_bytes(serialization.Encoding.DER)) for c in certs))
+    attrs_b = _lpb(b"".join(_lpb(struct.pack("<I", a) + b"x") for a in attrs))
+    signed = digests + certs_b + sdk + attrs_b
+    sigs = _lpb(_lpb(struct.pack("<I", alg) + _lpb(b"sig")))
+    return _lpb(_lpb(_lpb(signed) + sdk + sigs + _lpb(b"pubkey")))
+
+
+def with_sig_block(zip_bytes, blocks):
+    eocd = zip_bytes.rfind(b"PK\x05\x06")
+    cd = struct.unpack_from("<I", zip_bytes, eocd + 16)[0]
+    pairs = b"".join(struct.pack("<QI", len(v) + 4, i) + v for i, v in blocks.items())
+    size = len(pairs) + 8 + 16
+    block = struct.pack("<Q", size) + pairs + struct.pack("<Q", size) + b"APK Sig Block 42"
+    out = bytearray(zip_bytes[:cd] + block + zip_bytes[cd:])
+    struct.pack_into("<I", out, eocd + len(block) + 16, cd + len(block))
+    return bytes(out)
+
+
+def v1_files(cert, key, digests=("SHA-256",)):
+    sf = b"Signature-Version: 1.0\r\n" + b"".join(f"{d}-Digest-Manifest: AAAA\r\n".encode() for d in digests)
+    sf += b"\r\nName: classes.dex\r\nSHA-256-Digest: BBBB\r\n"
+    p7 = (_pkcs7.PKCS7SignatureBuilder().set_data(sf).add_signer(cert, key, hashes.SHA256())
+          .sign(serialization.Encoding.DER, [_pkcs7.PKCS7Options.DetachedSignature]))
+    return {"META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\r\n", "META-INF/CERT.SF": sf, "META-INF/CERT.RSA": p7}
+
+
+def make_signed_apk(path, v1=None, blocks=None):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("classes.dex", make_dex([b"AES/GCM/NoPadding"]))
+        for n, d in (v1 or {}).items():
+            z.writestr(n, d)
+    data = buf.getvalue()
+    if blocks:
+        data = with_sig_block(data, blocks)
+    path.write_bytes(data)
+    return str(path)
+
+
+V2, V3, V31 = 0x7109871A, 0xF05368C0, 0x1B93AD61
+
+
+def signing(path, min_sdk):
+    r = ca.TargetResult("apk", "x")
+    with zipfile.ZipFile(path) as z:
+        ca.check_signing(r, path, z, min_sdk)
+    return r
+
+
+def test_signing_block_roundtrip_and_zip_still_readable(tmp_path):
+    p = make_signed_apk(tmp_path / "a.apk", blocks={V2: sig_value([REL]), V3: sig_value([REL], v3=True)})
+    assert set(ca.apk_signing_blocks(p)) == {"v2", "v3"}
+    with zipfile.ZipFile(p) as z:
+        assert z.read("classes.dex").startswith(b"dex\n")
+    signers = ca.parse_v2v3_signers(ca.apk_signing_blocks(p)["v3"], v3=True)
+    assert signers[0]["certs"][0] == REL and signers[0]["sig_algs"] == [0x0103]
+
+
+def test_signing_v2_v3_clean(tmp_path):
+    p = make_signed_apk(tmp_path / "a.apk", blocks={V2: sig_value([REL]), V3: sig_value([REL], v3=True)})
+    s = statuses(signing(p, 26))
+    assert s == {"apk.signing.schemes": ca.PASS, "apk.signing.key": ca.PASS}  # same cert reported once
+
+
+@pytest.mark.parametrize("min_sdk,expected", [(21, ca.FAIL), (25, ca.FAIL), (26, ca.WARN), (None, ca.FAIL)])
+def test_signing_v1_only_janus(tmp_path, min_sdk, expected):
+    p = make_signed_apk(tmp_path / "a.apk", v1=v1_files(REL, _RSA2048))
+    r = signing(p, min_sdk)
+    s = statuses(r)
+    assert s["apk.signing.schemes"] == ca.WARN and s["apk.signing.janus"] == expected
+    assert "CWE-347" in next(f for f in r.findings if f.check == "apk.signing.janus").refs
+
+
+@pytest.mark.parametrize("min_sdk,expected", [(21, ca.INFO), (24, None)])
+def test_signing_v1_plus_v2_old_devices(tmp_path, min_sdk, expected):
+    p = make_signed_apk(tmp_path / "a.apk", v1=v1_files(REL, _RSA2048), blocks={V2: sig_value([REL])})
+    assert statuses(signing(p, min_sdk)).get("apk.signing.janus") == expected
+
+
+@pytest.mark.parametrize("digests,blocks,min_sdk,expected", [
+    (("SHA1",), None, 26, ca.WARN),
+    (("MD5", "SHA1"), None, 26, ca.FAIL),
+    (("SHA-256",), None, 26, None),
+    (("SHA1", "SHA-256"), None, 26, None),       # SHA-256 present
+    (("SHA1",), {V2: None}, 26, None),           # v2 covers API 24+ devices
+    (("SHA1",), {V2: None}, 21, ca.WARN),        # ...but not API <= 23
+])
+def test_signing_v1_digest(tmp_path, digests, blocks, min_sdk, expected):
+    blocks = {k: sig_value([REL]) for k in blocks} if blocks else None
+    p = make_signed_apk(tmp_path / "a.apk", v1=v1_files(REL, _RSA2048, digests), blocks=blocks)
+    assert statuses(signing(p, min_sdk)).get("apk.signing.v1_digest") == expected
+
+
+def test_signing_weak_key_and_debug_cert(tmp_path):
+    k = rsa.generate_private_key(65537, 1024)
+    dbg = signer_cert(k, "Android Debug")
+    p = make_signed_apk(tmp_path / "a.apk", blocks={V2: sig_value([dbg])})
+    r = signing(p, 26)
+    s = statuses(r)
+    assert s["apk.signing.key"] == ca.FAIL and s["apk.signing.debug_cert"] == ca.FAIL
+    assert "apk.signing.cert_hash" not in s
+    assert "MASTG-TEST-0225" in next(f for f in r.findings if f.check == "apk.signing.key").refs
+
+
+@pytest.mark.parametrize("h,expected", [(hashes.SHA1(), ca.INFO), (hashes.MD5(), ca.INFO),
+                                        (ValueError("unsupported"), None)])
+def test_signing_cert_self_signature_hash_is_info_only(h, expected):
+    r = ca.TargetResult("apk", "x")
+    ca.analyze_signing(r, {"v2": [{"certs": [_SigHashOverride(REL, h)], "attrs": []}]}, 26)
+    s = statuses(r)
+    assert s.get("apk.signing.cert_hash") == expected and s["apk.signing.key"] == ca.PASS
+
+
+def test_signing_rotation_info(tmp_path):
+    p = make_signed_apk(tmp_path / "a.apk", blocks={V3: sig_value([REL], v3=True, attrs=[0x3BA06F8C])})
+    assert statuses(signing(p, 28))["apk.signing.rotation"] == ca.INFO
+    p = make_signed_apk(tmp_path / "b.apk", blocks={V3: sig_value([REL], v3=True), V31: sig_value([REL], v3=True)})
+    s = statuses(signing(p, 28))
+    assert s["apk.signing.rotation"] == ca.INFO and s["apk.signing.schemes"] == ca.PASS
+
+
+def test_signing_unsigned_and_corrupt(tmp_path):
+    p = make_signed_apk(tmp_path / "u.apk")
+    assert statuses(signing(p, 26)) == {"apk.signing.schemes": ca.WARN}
+    p = make_signed_apk(tmp_path / "c.apk", blocks={V2: _lpb(_lpb(b"\xff\xff\xff\x7f"))})
+    assert statuses(signing(p, 26)) == {"apk.signing": ca.INCONCLUSIVE}
+
+
+def test_signing_block_absent_or_not_a_zip(tmp_path):
+    p = tmp_path / "x.bin"
+    p.write_bytes(b"no zip here" * 10)
+    assert ca.apk_signing_blocks(str(p)) == {}
+
+
+def test_audit_apk_runs_signing_checks(tmp_path):
+    p = make_signed_apk(tmp_path / "a.apk", v1=v1_files(REL, _RSA2048))
+    s = statuses(ca.audit_apk(p))
+    assert s["apk.signing.janus"] == ca.FAIL  # minSdk unknown in this fake (manifest unreadable) -> assume old
