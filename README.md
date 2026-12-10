@@ -84,6 +84,9 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
 ### Sites (`--site`)
 
 - **Certificate:** chain and hostname verification, expiry (WARN at under 30 days), not-yet-valid, key type and size (RSA under 2048 bits, EC under 256 bits and DSA fail), and MD5 or SHA-1 signatures
+- **Lifetime vs CA/B Forum limits:** validity over the limit in force on the certificate's issue date (825 days from 2018-03-01, 398 from 2020-09-01, 200 from 2026-03-15, 100 from 2027-03-15, 47 from 2029-03-15) is FAIL for a publicly trusted chain and INFO for a private CA (`--cafile` or unverified); INFO when renewals will fall under a shorter limit
+- **Chain as served** (Python 3.13+, SKIP otherwise): leaf-only or missing intermediate (WARN; breaks curl, Java and mobile clients even when browsers recover), wrong order (WARN), expired intermediate (WARN), root included or unrelated extra certificates (INFO)
+- **CA distrust:** chains to a root a browser has distrusted, from `profiles/ca_distrust.json` (Chrome: Entrust/AffirmTrust after 2024-11-11, Chunghwa Telecom/NetLock after 2025-07-31, by earliest SCT). FAIL when this certificate is affected, WARN when it predates the cutoff (renewals will not be trusted), INCONCLUSIVE when there are no embedded SCTs to check
 - **Protocols:** TLS 1.0 and 1.1 accepted (FAIL), and TLS 1.3 missing (WARN)
 - **Ciphers:** lists every TLS ≤1.2 cipher the server accepts and labels each one as weak (RC4, DES, NULL, EXPORT, anon and so on), without forward secrecy, CBC (non-AEAD), or strong
 - **Post-quantum:** whether hybrid `X25519MLKEM768` key exchange is negotiated (INFO only, because this is a recommendation rather than a vulnerability)

@@ -15,13 +15,13 @@ implemented **and** has tests, then update the progress table.
 | Phase | Theme | New deps | Done |
 |---|---|---|---|
 | 0 | Foundation | none | 5 / 5 |
-| 1 | Free passive wins | none | 6 / 16 |
+| 1 | Free passive wins | none | 9 / 16 |
 | 2 | Raw TLS engine | none | 0 / 12 |
 | 3 | DNS and email | `dnspython` | 0 / 12 |
 | 4 | Application layer deep | (`tomli` on 3.10) | 0 / 16 |
 | 5 | Mobile deep | androguard, optional LIEF | 0 / 11 |
 | 6 | Opt-in and active | optional `sslyze` (AGPL, Py ≥3.11) | 0 / 7 |
-| **Total** | | | **11 / 79** |
+| **Total** | | | **14 / 79** |
 
 ---
 
@@ -52,9 +52,12 @@ Makes every later check cheaper and safer to add.
   - Follow-up: the printable-run fallback for non-dex binaries matches 3-byte runs such as `RC4` inside machine code (seen in Flutter.framework). Consider requiring NUL-bounded C strings for exact-match rules in Mach-O/ELF before X6.
 
 ### Certificates and TLS
-- [ ] **T1** Certificate lifetime vs CA/B Forum limit (398 d → 200 d from 2026-03-15 → 100 d 2027-03-15 → 47 d 2029-03-15) · passive · FP Low · Pri High
-- [ ] **T2** Chain completeness and order (missing intermediates, extra roots, expired intermediates) · passive · FP Low · Pri High
-- [ ] **T3** CA distrust table (Entrust, Chunghwa, Netlock, legacy Sectigo roots), versioned JSON with sources · passive · FP Low · Pri High
+- [x] **T1** Certificate lifetime vs CA/B Forum limit (398 d → 200 d from 2026-03-15 → 100 d 2027-03-15 → 47 d 2029-03-15) · passive · FP Low · Pri High
+  - "Exceeds the next limit" is INFO (renewal note), not WARN as in the report: the current certificate is compliant.
+- [x] **T2** Chain completeness and order (missing intermediates, extra roots, expired intermediates) · passive · FP Low · Pri High
+  - Structural check of `get_unverified_chain()` (Python 3.13+) plus the OpenSSL verify error; no AIA `caIssuers` fetch (would contact the CA).
+- [x] **T3** CA distrust table (Entrust, Chunghwa, Netlock, legacy Sectigo roots), versioned JSON with sources · passive · FP Low · Pri High
+  - `profiles/ca_distrust.json`: Entrust/AffirmTrust (9 roots) and Chunghwa/NetLock (3 roots), root names and cutoffs checked against Google's posts on 2026-12-10. Not yet encoded: legacy Sectigo/COMODO schedule and eMudhra (need primary sources), Apple/Mozilla Entrust cutoffs.
 - [ ] **T10** Tag static RSA / static DH suites as ROBOT / Raccoon preconditions · passive · FP Low · Pri Med
 
 ### Web and API

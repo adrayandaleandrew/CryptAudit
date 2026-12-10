@@ -31,6 +31,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 
 from cryptography import x509
+from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
@@ -75,6 +76,9 @@ REFS: dict[str, list[str]] = {
     "cert.expiry":    _TLS,
     "cert.notbefore": _TLS,
     "cert.key":       ["CWE-326", *_TLS, "NIST IR 8547"],
+    "cert.cab_lifetime": _TLS,
+    "cert.chain":     _TLS,
+    "cert.distrust":  ["CWE-295", *_TLS],
     "cert.sighash":   ["CWE-328", *_TLS],
     "pq.hybrid_kex":  ["NIST IR 8547"],
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
@@ -354,10 +358,14 @@ def _client_ciphers_tls12() -> list[str]:
 
 
 def check_certificate(res, host, port, cafile, insecure, profile=None):
+    p = profile or BASELINE
+    verified, verify_error = False, None
     try:
         _handshake(host, port, _probe_ctx(cafile, verify=True))
         res.add("cert.verify", PASS, "Certificate chain and hostname verified")
+        verified = True
     except ssl.SSLCertVerificationError as e:
+        verify_error = e.verify_message or str(e)
         status = INFO if insecure else FAIL
         res.add("cert.verify", status, f"Verification failed: {e.verify_message}",
                 "Use a certificate from a trusted CA (or pass --cafile for an internal CA); "
@@ -372,6 +380,208 @@ def check_certificate(res, host, port, cafile, insecure, profile=None):
         return
     cert = x509.load_der_x509_certificate(der)
     analyze_cert(res, cert, profile=profile)
+    # Publicly trusted = verified against the system store (an internal --cafile CA is exempt from CA/B rules).
+    analyze_lifetime(res, cert, public=verified and not cafile, now=p.now)
+    try:
+        raw = _peer_chain(host, port)
+    except (OSError, ssl.SSLError):
+        raw = None
+    if raw is None:
+        res.add("cert.chain", SKIP, "Presented chain not available (needs Python 3.13+); chain checks skipped")
+        chain = [cert]
+    else:
+        try:
+            chain = [x509.load_der_x509_certificate(d) for d in raw] or [cert]
+        except ValueError as e:
+            res.add("cert.chain", INCONCLUSIVE, f"Presented chain could not be parsed: {e}")
+            chain = [cert]
+        else:
+            analyze_chain(res, chain, p.now, verify_error)
+    analyze_distrust(res, chain, p.now)
+
+
+# --------------------------------------------------------------------------
+# T1 certificate lifetime vs CA/B Forum limits
+# --------------------------------------------------------------------------
+# Maximum validity for publicly trusted TLS certificates, by notBefore date
+# (Baseline Requirements; SC-081v3 from 2026). (start, max days), newest last.
+CAB_LIFETIME_SCHEDULE = [
+    (dt.datetime(2018, 3, 1, tzinfo=dt.timezone.utc), 825),
+    (dt.datetime(2020, 9, 1, tzinfo=dt.timezone.utc), 398),
+    (dt.datetime(2026, 3, 15, tzinfo=dt.timezone.utc), 200),
+    (dt.datetime(2027, 3, 15, tzinfo=dt.timezone.utc), 100),
+    (dt.datetime(2029, 3, 15, tzinfo=dt.timezone.utc), 47),
+]
+
+
+def cab_max_days(not_before: dt.datetime) -> int | None:
+    limit = None
+    for start, days in CAB_LIFETIME_SCHEDULE:
+        if not_before >= start:
+            limit = days
+    return limit
+
+
+def analyze_lifetime(res, cert: x509.Certificate, public: bool, now: dt.datetime):
+    nb, na = cert.not_valid_before_utc, cert.not_valid_after_utc
+    limit = cab_max_days(nb)
+    if limit is None:
+        return
+    seconds = (na - nb).total_seconds() + 1  # validity is inclusive of both ends (RFC 5280)
+    days = seconds / 86400
+    if seconds > limit * 86400:
+        if public:
+            res.add("cert.cab_lifetime", FAIL, f"Validity {days:.0f} days exceeds the CA/B limit of {limit} days "
+                    f"for certificates issued from {nb:%Y-%m-%d}; browsers may reject it",
+                    "Reissue within the limit; report the CA's misissuance.")
+        else:
+            res.add("cert.cab_lifetime", INFO, f"Validity {days:.0f} days (CA/B limit {limit} days applies to public "
+                    "CAs only; this chain is not publicly trusted)")
+        return
+    if public:
+        for start, nxt in CAB_LIFETIME_SCHEDULE:
+            if now < start <= na and nxt < limit:
+                res.add("cert.cab_lifetime", INFO, f"Validity {days:.0f} days is within the {limit}-day limit; "
+                        f"certificates issued from {start:%Y-%m-%d} are limited to {nxt} days",
+                        "Automate renewal (ACME) before the shorter limit applies.")
+                return
+        res.add("cert.cab_lifetime", PASS, f"Validity {days:.0f} days, within the CA/B limit of {limit} days")
+
+
+# --------------------------------------------------------------------------
+# T2 chain completeness and order
+# --------------------------------------------------------------------------
+def _peer_chain(host, port) -> list[bytes] | None:
+    """DER certificates exactly as the server sent them (Python 3.13+), else None."""
+    if not hasattr(ssl.SSLSocket, "get_unverified_chain"):
+        return None
+    with socket.create_connection((host, port), timeout=TIMEOUT) as sock:
+        with _legacy_ctx().wrap_socket(sock, server_hostname=host) as s:
+            return list(s.get_unverified_chain() or [])
+
+
+def _issued_by(cert, issuer) -> bool:
+    try:
+        cert.verify_directly_issued_by(issuer)
+        return True
+    except Exception:  # name mismatch, bad signature, unsupported key
+        return False
+
+
+def _self_signed(c) -> bool:
+    return c.issuer == c.subject and _issued_by(c, c)
+
+
+def _short(name: x509.Name) -> str:
+    for oid in (NameOID.COMMON_NAME, NameOID.ORGANIZATIONAL_UNIT_NAME, NameOID.ORGANIZATION_NAME):
+        attrs = name.get_attributes_for_oid(oid)
+        if attrs:
+            return str(attrs[0].value)
+    return name.rfc4514_string() or "(empty)"
+
+
+def analyze_chain(res, chain: list[x509.Certificate], now: dt.datetime, verify_error: str | None = None):
+    if not chain:
+        return
+    path, used, out_of_order = [0], {0}, False
+    while not _self_signed(chain[path[-1]]):
+        nxt = next((j for j in range(len(chain)) if j not in used and _issued_by(chain[path[-1]], chain[j])), None)
+        if nxt is None:
+            break
+        out_of_order |= nxt != path[-1] + 1
+        path.append(nxt)
+        used.add(nxt)
+    top = chain[path[-1]]
+    ok = True
+    if len(chain) == 1 and not _self_signed(chain[0]):
+        res.add("cert.chain.incomplete", WARN, f"Server sends only the leaf certificate (issuer "
+                f"{_short(chain[0].issuer)} not sent); browsers may recover via AIA, but curl, Java, mobile and "
+                "IoT clients fail", "Serve the leaf followed by its intermediate certificate(s) (fullchain.pem).")
+        ok = False
+    elif not _self_signed(top) and verify_error and "local issuer" in verify_error:
+        res.add("cert.chain.incomplete", WARN, f"Chain ends at {_short(top.subject)}, whose issuer "
+                f"{_short(top.issuer)} was not sent and is not a trusted root", "Serve the missing intermediate(s).")
+        ok = False
+    if out_of_order:
+        res.add("cert.chain.order", WARN, "Chain certificates are not in issuing order (leaf, then its issuer, ...)",
+                "Order the chain file leaf first, then each issuer.")
+        ok = False
+    for i in path[1:]:
+        c = chain[i]
+        if c.not_valid_after_utc < now:
+            res.add("cert.chain.expired", WARN, f"Expired chain certificate sent: {_short(c.subject)} "
+                    f"(expired {c.not_valid_after_utc:%Y-%m-%d})", "Remove or replace the expired intermediate.")
+            ok = False
+    if len(path) > 1 and _self_signed(top):
+        res.add("cert.chain.root_sent", INFO, f"Server also sends the root {_short(top.subject)} (unneeded bytes)",
+                "Omit the root from the served chain.")
+    extra = [chain[j] for j in range(len(chain)) if j not in used]
+    if extra:
+        res.add("cert.chain.extra", INFO, f"{len(extra)} certificate(s) sent that are not in the leaf's chain: "
+                f"{', '.join(_short(c.subject) for c in extra)}", "Serve only the leaf's own chain.")
+    if ok:
+        res.add("cert.chain", PASS, f"{len(chain)} certificate(s) sent, complete and in order")
+
+
+# --------------------------------------------------------------------------
+# T3 CA distrust (root-program actions, data in profiles/ca_distrust.json)
+# --------------------------------------------------------------------------
+_NAME_OIDS = {"CN": NameOID.COMMON_NAME, "OU": NameOID.ORGANIZATIONAL_UNIT_NAME, "O": NameOID.ORGANIZATION_NAME,
+              "C": NameOID.COUNTRY_NAME}
+
+
+def load_distrust(profile_dir=PROFILE_DIR) -> list[dict]:
+    try:
+        return _read_json("ca_distrust.json", profile_dir)["entries"]
+    except FileNotFoundError:
+        return []
+
+
+def _name_matches(name: x509.Name, match: dict) -> bool:
+    for k, want in match.items():
+        if want not in [str(a.value) for a in name.get_attributes_for_oid(_NAME_OIDS[k])]:
+            return False
+    return True
+
+
+def earliest_sct(cert: x509.Certificate) -> dt.datetime | None:
+    try:
+        scts = cert.extensions.get_extension_for_class(x509.PrecertificateSignedCertificateTimestamps).value
+    except x509.ExtensionNotFound:
+        return None
+    times = [t.timestamp.replace(tzinfo=dt.timezone.utc) for t in scts]
+    return min(times) if times else None
+
+
+def analyze_distrust(res, chain: list[x509.Certificate], now: dt.datetime, entries: list[dict] | None = None):
+    if not chain:
+        return
+    entries = load_distrust() if entries is None else entries
+    leaf = chain[0]
+    names = [c.issuer for c in chain] + [c.subject for c in chain[1:]]
+    for e in entries:
+        root = next((r for r in e["roots"] if any(_name_matches(n, r["match"]) for n in names)), None)
+        if root is None:
+            continue
+        label = ", ".join(f"{k}={v}" for k, v in root["match"].items())
+        cutoff = dt.datetime.fromisoformat(e["cutoff"].replace("Z", "+00:00"))
+        sct = earliest_sct(leaf)
+        when = sct or leaf.not_valid_before_utc  # notBefore <= issuance <= first SCT, so notBefore > cutoff is decisive
+        src = f"{e['program']} ({e['since_version']}; {e['source']})"
+        if when > cutoff:
+            res.add("cert.distrust", FAIL if now >= cutoff else WARN,
+                    f"Chains to {label}, distrusted by {src} for certificates whose earliest SCT is after "
+                    f"{cutoff:%Y-%m-%d}; this certificate's is {when:%Y-%m-%d}"
+                    + ("" if sct else " (from notBefore; no embedded SCTs)"),
+                    "Replace the certificate with one from a CA trusted by all root programs.")
+        elif sct is None:
+            res.add("cert.distrust", INCONCLUSIVE, f"Chains to {label} ({src} cutoff {cutoff:%Y-%m-%d}); "
+                    "no embedded SCTs, so the earliest SCT date cannot be checked",
+                    "Check the SCTs with: openssl s_client -ct")
+        else:
+            res.add("cert.distrust", WARN, f"Chains to {label}: this certificate predates the {src} cutoff "
+                    f"({cutoff:%Y-%m-%d}) and is still trusted, but renewals from this CA will not be",
+                    "Move to another CA before renewal.")
 
 
 def analyze_cert(res, cert: x509.Certificate, now: dt.datetime | None = None, profile: Profile | None = None):
