@@ -24,11 +24,13 @@ import os
 import plistlib
 import re
 import shutil
+import smtplib
 import socket
 import ssl
 import struct
 import subprocess
 import sys
+import time
 import warnings
 import zipfile
 import zlib
@@ -51,7 +53,7 @@ except ImportError:
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
 # Probing legacy TLS versions is the point of this tool; silence the stdlib warning.
@@ -107,6 +109,15 @@ REFS: dict[str, list[str]] = {
     "dns.dnssec.nsec3_optout": ["RFC 9276"],
     "dns.dnssec.ds_digest": ["RFC 9905"],
     "dns.caa":        ["RFC 8659"],
+    "email.spf":      ["RFC 7208"],
+    "email.dmarc":    ["RFC 7489"],
+    "email.tlsrpt":   ["RFC 8460"],
+    "email.mta_sts":  ["RFC 8461"],
+    "email.dkim":     ["RFC 6376", "RFC 8301"],
+    "email.smtp":     ["CWE-319", "RFC 3207"],
+    "email.dane":     ["RFC 7672"],
+    "http.security_txt": ["RFC 9116"],
+    "http.hsts_preload_list": ["WSTG-CONF-07"],
     "dns.https_rr":   ["RFC 9460"],
     "dns.ech":        ["RFC 9848"],
     "http.hsts":      ["CWE-319", "WSTG-CONF-07"],
@@ -1927,6 +1938,103 @@ def check_oidc(res, host, port, cafile):
         analyze_jwks(res, jwks, uri)
 
 
+# --------------------------------------------------------------------------
+# D13 security.txt (RFC 9116) and D12 HSTS preload list status (opt-in, third-party API)
+# --------------------------------------------------------------------------
+def parse_security_txt(text: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        fields.setdefault(k.strip().lower(), []).append(v.strip())
+    return fields
+
+
+def check_security_txt(res, host, port, cafile, now: dt.datetime):
+    try:
+        status, headers, body = _http(host, port, "/.well-known/security.txt", cafile=cafile, insecure=True)
+    except Exception:
+        return
+    text = body.decode("utf-8", "replace") if body else ""
+    ctype = (headers.get("Content-Type") or "").lower()
+    if status != 200 or "html" in ctype or "contact:" not in text.lower():
+        res.add("http.security_txt", INFO, "No /.well-known/security.txt (RFC 9116): researchers have no published "
+                "way to report vulnerabilities", "Publish one with Contact: and Expires: fields.")
+        return
+    f = parse_security_txt(text)
+    expires = f.get("expires", [])
+    if len(expires) != 1:
+        res.add("http.security_txt", WARN, f"security.txt needs exactly one Expires field (found {len(expires)})",
+                "Add a single Expires: field less than a year ahead.")
+        return
+    try:
+        exp = dt.datetime.fromisoformat(expires[0].replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        res.add("http.security_txt", WARN, f"security.txt Expires is not an RFC 3339 date: {expires[0]}",
+                "Use e.g. Expires: 2027-06-30T23:00:00.000Z")
+        return
+    if exp < now:
+        res.add("http.security_txt", WARN, f"security.txt expired on {exp:%Y-%m-%d}: treat its contacts as stale",
+                "Review the contacts and set a new Expires date.")
+    elif exp - now > dt.timedelta(days=366):
+        res.add("http.security_txt", INFO, f"security.txt Expires {exp:%Y-%m-%d} is more than a year ahead "
+                "(RFC 9116: SHOULD be less than a year)", "Use a shorter Expires and review it yearly.")
+    else:
+        res.add("http.security_txt", PASS, f"security.txt: Contact {', '.join(f['contact'][:3])}; "
+                f"expires {exp:%Y-%m-%d}")
+
+
+HSTS_PRELOAD_API = "https://hstspreload.org/api/v2/status?domain="
+
+
+def hstspreload_status(domain: str) -> dict:
+    """Query hstspreload.org (undocumented v2 API; fields seen: name, status, bulk, preloadedDomain)."""
+    import urllib.request
+    req = urllib.request.Request(HSTS_PRELOAD_API + urllib.parse.quote(domain),
+                                 headers={"User-Agent": f"crypto-audit/{TOOL_VERSION}"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as r:
+        return json.loads(r.read(65536))
+
+
+def check_hsts_preload_list(res, host: str, hsts: str | None):
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    try:
+        st = hstspreload_status(host)
+        status = str(st.get("status", "unknown"))
+    except Exception as e:
+        res.add("http.hsts_preload_list", INCONCLUSIVE, f"hstspreload.org status lookup failed: {e}")
+        return
+    via = st.get("preloadedDomain") or ""
+    d = _hsts_directives(hsts or "")
+    try:
+        age = int(d.get("max-age", "0"))
+    except ValueError:
+        age = 0
+    if status == "preloaded":
+        where = f" (via {via})" if via and via != host else ""
+        res.add("http.hsts_preload_list", PASS, f"{host} is on the HSTS preload list{where}")
+        if not via or via == host:
+            missing = [x for x, ok in (("preload", "preload" in d), ("includeSubDomains", "includesubdomains" in d),
+                                       ("max-age >= 31536000", age >= 31536000)) if not ok]
+            if missing:
+                res.add("http.hsts_preload_list.header", WARN, f"Preloaded, but the header now lacks "
+                        f"{', '.join(missing)}: the domain may be dropped from the list at the next scan",
+                        "Keep 'max-age=63072000; includeSubDomains; preload'.")
+    elif status == "pending":
+        res.add("http.hsts_preload_list", INFO, f"{host} is submitted and pending inclusion in the preload list")
+    else:
+        res.add("http.hsts_preload_list", INFO, f"{host} is not on the HSTS preload list (status {status})"
+                + (": the header asks for preload, submit it at hstspreload.org" if "preload" in d else ""))
+
+
 def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     p = profile or BASELINE
     try:
@@ -1938,6 +2046,7 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     hsts = headers.get("Strict-Transport-Security")
     m = re.search(r"max-age=\"?(\d+)", hsts or "")
     res.facts["hsts_age"] = int(m.group(1)) if m else 0
+    res.facts["hsts"] = hsts or ""
     if not hsts:
         res.add("http.hsts", WARN, "No Strict-Transport-Security header",
                 "Add 'Strict-Transport-Security: max-age=31536000; includeSubDomains'.")
@@ -1969,6 +2078,7 @@ def check_http(res, host, port, http_port, cafile, insecure, profile=None):
     page_urls = parse_page(body).urls if body and _is_html(headers) else []
     check_jwts(res, headers, body, page_urls, p.now)
     check_oidc(res, host, port, cafile)
+    check_security_txt(res, host, port, cafile, p.now)
 
     if http_port == 0:
         return
@@ -1998,7 +2108,8 @@ def parse_hostport(spec: str, default=443) -> tuple[str, int]:
     return spec, default
 
 
-def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None):
+def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_port=80, profile=None,
+               hsts_api=False):
     p = profile or BASELINE
     host, port = parse_hostport(spec)
     res = TargetResult("site", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
@@ -2024,6 +2135,8 @@ def audit_site(spec, cafile=None, insecure=False, openssl_bin="openssl", http_po
     groups = check_groups(res, host, port)
     check_pq(res, host, port, openssl_bin, profile=p, groups=groups)
     check_http(res, host, port, http_port, cafile, insecure, profile=p)
+    if hsts_api:
+        check_hsts_preload_list(res, host, res.facts.get("hsts"))
     check_compliance(res, p)
     return res
 
@@ -3388,6 +3501,446 @@ def audit_dns(domain: str, profile=None) -> TargetResult:
 
 
 # --------------------------------------------------------------------------
+# Email checks (--email): D9 SPF/DMARC, D7 TLS-RPT, D3 MTA-STS, D5 DKIM, D4 MX STARTTLS, D8 DANE
+# --------------------------------------------------------------------------
+SMTP_PORT = 25
+DKIM_DELAY = 0.1  # seconds between DKIM selector guesses (<= 10 queries/s)
+# Common selectors, roughly by provider (Microsoft 365, Google, Mailchimp/Mandrill, SendGrid, Amazon SES custom,
+# Fastmail, Zoho, Proton, Mailgun, Postmark, generic). Absence is never proof: random selectors can't be guessed.
+DKIM_GUESSES = ["selector1", "selector2", "google", "default", "k1", "k2", "k3", "mandrill", "s1", "s2", "smtp",
+                "dkim", "mail", "mx", "email", "fm1", "fm2", "fm3", "zmail", "zoho", "protonmail", "protonmail2",
+                "protonmail3", "mailgun", "mg", "pm", "krs", "everlytickey1", "everlytickey2", "sig1", "key1",
+                "key2", "s1024", "s2048", "20230601", "20221208", "20210112", "dk", "mta", "sendgrid"]
+HOSTED_MX = {"google.com": "Google", "googlemail.com": "Google", "outlook.com": "Microsoft",
+             "protection.outlook.com": "Microsoft", "pphosted.com": "Proofpoint", "mimecast.com": "Mimecast"}
+
+
+def txt_records(name: str) -> tuple[list[str], str]:
+    a = dns_lookup(name, "TXT")
+    return [b"".join(r.strings).decode("utf-8", "replace") for r in a.records], a.status
+
+
+def _tags(record: str) -> dict[str, str]:
+    out = {}
+    for part in record.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k:
+            out.setdefault(k.strip().lower(), v.strip())
+    return out
+
+
+def spf_record(domain: str) -> tuple[list[str], str]:
+    recs, st = txt_records(domain)
+    return [r for r in recs if re.match(r"v=spf1(\s|$)", r, re.I)], st
+
+
+def spf_lookup_count(domain: str, depth: int = 0, seen: set | None = None) -> int:
+    """DNS-querying terms (include, a, mx, ptr, exists, redirect), counted recursively (RFC 7208 4.6.4)."""
+    seen = seen if seen is not None else set()
+    if depth > 10 or domain in seen:
+        return 0
+    seen.add(domain)
+    recs, _ = spf_record(domain)
+    if len(recs) != 1:
+        return 0
+    n = 0
+    for term in recs[0].split()[1:]:
+        t = term.lstrip("+-~?").lower()
+        if t.startswith("include:") or t.startswith("redirect="):
+            n += 1 + spf_lookup_count(re.split(r"[:=]", term, maxsplit=1)[1], depth + 1, seen)
+        elif t in ("a", "mx", "ptr") or re.match(r"(a|mx|ptr)[:/]|exists:", t):
+            n += 1
+    return n
+
+
+def analyze_spf_dmarc(res, domain: str):
+    recs, st = spf_record(domain)
+    if st == "error":
+        res.add("email.spf", INCONCLUSIVE, f"SPF lookup failed for {domain}")
+    elif not recs:
+        res.add("email.spf", WARN, "No SPF record: anyone can claim to send mail for this domain",
+                f'Publish e.g. {domain}. TXT "v=spf1 mx -all".')
+    elif len(recs) > 1:
+        res.add("email.spf", FAIL, f"{len(recs)} SPF records (permerror: receivers ignore all of them)",
+                "Merge into a single v=spf1 record.")
+    else:
+        rec = recs[0]
+        terms = rec.lower().split()
+        allq = next((t[0] if t[0] in "+-~?" else "+" for t in terms if t.lstrip("+-~?") == "all"), None)
+        n = spf_lookup_count(domain)
+        if allq == "+":
+            res.add("email.spf", FAIL, f"SPF ends in +all (anyone may send): {rec}", "Use -all or ~all.")
+        elif n > 10:
+            res.add("email.spf", FAIL, f"SPF needs {n} DNS lookups (limit 10: permerror at receivers): {rec}",
+                    "Flatten includes or remove unused ones.")
+        elif allq == "?" or (allq is None and not any(t.startswith("redirect=") for t in terms)):
+            res.add("email.spf", WARN, f"SPF is neutral for other senders ({'?all' if allq else 'no all'}): {rec}",
+                    "End the record with -all (or ~all).")
+        else:
+            res.add("email.spf", PASS, f"SPF ({n} lookups): {rec}")
+        if any(t.lstrip("+-~?").startswith("ptr") for t in terms):
+            res.add("email.spf.ptr", INFO, "SPF uses ptr (RFC 7208: SHOULD NOT; slow and unreliable)",
+                    "Replace ptr with ip4/ip6 or include.")
+    recs, st = txt_records(f"_dmarc.{domain}")
+    dmarc = [r for r in recs if re.match(r"v=DMARC1\s*(;|$)", r, re.I)]
+    if st == "error":
+        res.add("email.dmarc", INCONCLUSIVE, "DMARC lookup failed")
+    elif not dmarc:
+        res.add("email.dmarc", WARN, "No DMARC record (required by Gmail/Yahoo for bulk senders)",
+                f'Publish _dmarc.{domain}. TXT "v=DMARC1; p=none; rua=mailto:dmarc@{domain}", then tighten p=.')
+    elif len(dmarc) > 1:
+        res.add("email.dmarc", FAIL, f"{len(dmarc)} DMARC records (receivers ignore all of them)",
+                "Keep a single v=DMARC1 record.")
+    else:
+        t = _tags(dmarc[0])
+        pol = t.get("p", "").lower()
+        if pol not in ("none", "quarantine", "reject"):
+            res.add("email.dmarc", FAIL, f"DMARC record has no valid p= tag: {dmarc[0]}", "Set p=quarantine or p=reject.")
+        elif pol == "none":
+            res.add("email.dmarc", WARN, "DMARC p=none: monitoring only, spoofed mail is still delivered",
+                    "Move to p=quarantine, then p=reject, once reports are clean.")
+        else:
+            res.add("email.dmarc", PASS, f"DMARC p={pol}" + (f", rua {t['rua']}" if t.get("rua") else ""))
+        if pol in ("quarantine", "reject") and t.get("pct", "100") != "100":
+            res.add("email.dmarc.pct", INFO, f"DMARC applies to pct={t.get('pct')}% of failing mail")
+        if pol in ("quarantine", "reject") and t.get("sp", "").lower() == "none":
+            res.add("email.dmarc.sp", INFO, "DMARC sp=none: subdomains are not protected", "Set sp=quarantine or reject.")
+
+
+def analyze_tlsrpt(res, domain: str):
+    recs, st = txt_records(f"_smtp._tls.{domain}")
+    recs = [r for r in recs if re.match(r"v=TLSRPTv1\s*(;|$)", r, re.I)]
+    if st == "error":
+        res.add("email.tlsrpt", INCONCLUSIVE, "TLS-RPT lookup failed")
+    elif not recs:
+        res.add("email.tlsrpt", INFO, "No TLS-RPT record: you get no reports of failed TLS delivery",
+                f'Publish _smtp._tls.{domain}. TXT "v=TLSRPTv1; rua=mailto:tlsrpt@{domain}".')
+    else:
+        rua = [u.strip() for u in _tags(recs[0]).get("rua", "").split(",") if u.strip()]
+        bad = [u for u in rua if not re.match(r"(mailto:[^@\s]+@[^@\s]+|https://\S+)$", u, re.I)]
+        if not rua or bad or len(recs) > 1:
+            res.add("email.tlsrpt", WARN, f"Invalid TLS-RPT record: {recs[0]}" + (" (multiple records)" if len(recs) > 1 else ""),
+                    "rua must be a comma-separated list of mailto: or https: URIs (RFC 8460).")
+        else:
+            res.add("email.tlsrpt", PASS, f"TLS-RPT reports go to {', '.join(rua)}")
+
+
+def mx_hosts(domain: str) -> tuple[list[str], str]:
+    a = dns_lookup(domain, "MX")
+    hosts = [str(r.exchange).rstrip(".").lower() for r in sorted(a.records, key=lambda r: r.preference)]
+    return hosts, a.status
+
+
+def mta_sts_matches(host: str, patterns: list[str]) -> bool:
+    for p in patterns:
+        p = p.lower().rstrip(".")
+        if p.startswith("*."):
+            if host.endswith(p[1:]) and "." not in host[:-len(p) + 1]:
+                return True
+        elif host == p:
+            return True
+    return False
+
+
+def parse_mta_sts_policy(text: str) -> dict:
+    pol: dict = {"mx": []}
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        k, v = k.strip().lower(), v.strip()
+        if k == "mx":
+            pol["mx"].append(v)
+        elif k:
+            pol.setdefault(k, v)
+    return pol
+
+
+def analyze_mta_sts(res, domain: str, mx: list[str]):
+    recs, st = txt_records(f"_mta-sts.{domain}")
+    recs = [r for r in recs if re.match(r"v=STSv1\s*(;|$)", r, re.I)]
+    if st == "error":
+        res.add("email.mta_sts", INCONCLUSIVE, "MTA-STS lookup failed")
+        return None
+    if not recs:
+        res.add("email.mta_sts", INFO, "No MTA-STS: senders fall back to opportunistic (downgradable) TLS",
+                "Publish an MTA-STS policy (RFC 8461), starting with mode: testing.")
+        return None
+    host = f"mta-sts.{domain}"
+    try:
+        status, headers, body = _http(host, 443, "/.well-known/mta-sts.txt", insecure=False)
+    except ssl.SSLCertVerificationError as e:
+        res.add("email.mta_sts", FAIL, f"MTA-STS policy host {host} has an invalid certificate "
+                f"({e.verify_message}): senders treat the policy as absent", "Serve the policy with a valid certificate.")
+        return None
+    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+        res.add("email.mta_sts", FAIL, f"MTA-STS record published but the policy at https://{host}/.well-known/"
+                f"mta-sts.txt is unreachable ({e})", "Serve the policy file, or remove the _mta-sts record.")
+        return None
+    if status != 200:
+        res.add("email.mta_sts", FAIL, f"MTA-STS policy fetch returned HTTP {status} (redirects are not followed)",
+                "Serve the policy with status 200 at the exact URL.")
+        return None
+    pol = parse_mta_sts_policy(body.decode("utf-8", "replace"))
+    mode = pol.get("mode", "").lower()
+    try:
+        age = int(pol.get("max_age", ""))
+    except ValueError:
+        age = -1
+    if pol.get("version") != "STSv1" or mode not in ("enforce", "testing", "none") or age < 0:
+        res.add("email.mta_sts", FAIL, "MTA-STS policy is malformed (needs version: STSv1, mode, max_age)",
+                "Fix the policy file (RFC 8461 3.2).")
+        return None
+    unmatched = [h for h in mx if not mta_sts_matches(h, pol["mx"])]
+    if unmatched and mode != "none":
+        res.add("email.mta_sts.mx", FAIL if mode == "enforce" else WARN,
+                f"MX host(s) not covered by the policy's mx patterns: {', '.join(unmatched)}"
+                + (" (senders will refuse to deliver to them)" if mode == "enforce" else ""),
+                "Add matching mx: lines to the policy.")
+    if mode == "enforce":
+        res.add("email.mta_sts", PASS, f"MTA-STS mode enforce, max_age {age}s, mx {', '.join(pol['mx'])}")
+    else:
+        res.add("email.mta_sts", WARN, f"MTA-STS mode {mode}: TLS failures are reported, not blocked",
+                "Move to mode: enforce once TLS-RPT reports are clean.")
+    if age < 86400:
+        res.add("email.mta_sts.max_age", WARN, f"MTA-STS max_age {age}s (under a day): little protection between "
+                "fetches", "Use max_age of at least 604800 (a week); RFC 8461 suggests weeks.")
+    return pol
+
+
+def dkim_key_strength(record: str) -> tuple[str, str, str]:
+    """(status, detail, fix) for one DKIM key record."""
+    t = _tags(record)
+    k = t.get("k", "rsa").lower()
+    p = re.sub(r"\s+", "", t.get("p", ""))
+    if not p:
+        return INFO, "revoked (empty p=)", ""
+    try:
+        raw = base64.b64decode(p + "=" * (-len(p) % 4))
+    except ValueError:
+        return FAIL, "p= is not valid base64", "Republish the key."
+    if k == "ed25519":
+        return (PASS, "Ed25519 (RFC 8463)", "") if len(raw) == 32 else (FAIL, "malformed Ed25519 key", "Republish it.")
+    try:
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+        key = load_der_public_key(raw)
+    except ValueError:
+        return FAIL, "p= is not a valid public key", "Republish the key."
+    if not isinstance(key, rsa.RSAPublicKey):
+        return INFO, f"key type {type(key).__name__}", ""
+    bits = key.key_size
+    if bits < 1024:
+        return FAIL, f"RSA {bits} bits (receivers reject under 1024, RFC 8301)", "Rotate to RSA 2048 or Ed25519."
+    if bits < 2048:
+        return WARN, f"RSA {bits} bits (RFC 8301: SHOULD be 2048)", "Rotate to RSA 2048."
+    return PASS, f"RSA {bits} bits", ""
+
+
+def analyze_dkim(res, domain: str, selectors: list[str], guess: bool = True):
+    tried, found = [], 0
+    candidates = list(dict.fromkeys(selectors + (DKIM_GUESSES if guess else [])))
+    if not candidates:
+        res.add("email.dkim", SKIP, "No DKIM selectors to check (--no-dkim-guess without --dkim-selector)")
+        return
+    for i, sel in enumerate(candidates):
+        if i and sel not in selectors:
+            time.sleep(DKIM_DELAY)
+        tried.append(sel)
+        recs, _ = txt_records(f"{sel}._domainkey.{domain}")
+        recs = [r for r in recs if "p=" in r]
+        if not recs:
+            if sel in selectors:
+                res.add(f"email.dkim.{sel}", WARN, f"No DKIM key at {sel}._domainkey.{domain}",
+                        "Check the selector name.")
+            continue
+        found += 1
+        st, detail, fix = dkim_key_strength(recs[0])
+        res.add(f"email.dkim.{sel}", st, f"DKIM selector {sel}: {detail}", fix)
+        t = _tags(recs[0])
+        h = [x.strip().lower() for x in t.get("h", "").split(":") if x.strip()]
+        if h and "sha256" not in h:
+            res.add(f"email.dkim.{sel}.hash", WARN, f"DKIM selector {sel} allows only {', '.join(h)} "
+                    "(RFC 8301: sha1 MUST NOT be used for signing)", "Use h=sha256 or drop h=.")
+        if "y" in [x.strip() for x in t.get("t", "").split(":")]:
+            res.add(f"email.dkim.{sel}.testing", INFO, f"DKIM selector {sel} is in testing mode (t=y)")
+    if not found:
+        res.add("email.dkim", INCONCLUSIVE, f"No DKIM key found among {len(tried)} selector(s) "
+                f"({'user-given and ' if selectors else ''}{'common names' if guess else 'no guessing'}); "
+                "providers with random selectors (e.g. Amazon SES) cannot be found this way",
+                "Pass --dkim-selector with the s= value from a received message's DKIM-Signature header.")
+
+
+def _smtp_tls(host: str, ctx: ssl.SSLContext):
+    """EHLO, STARTTLS, EHLO, QUIT. Never sends MAIL FROM. Returns (version, cipher, leaf DER, chain DERs)."""
+    s = smtplib.SMTP(host, SMTP_PORT, timeout=TIMEOUT)
+    try:
+        s.ehlo()
+        if not s.has_extn("starttls"):
+            return None
+        s.starttls(context=ctx)
+        sock = s.sock
+        chain = list(sock.get_unverified_chain() or []) if hasattr(sock, "get_unverified_chain") else []
+        info = (sock.version(), sock.cipher(), sock.getpeercert(binary_form=True), chain)
+        s.ehlo()
+        return info
+    finally:
+        try:
+            s.quit()
+        except (smtplib.SMTPException, OSError):
+            s.close()
+
+
+def analyze_tlsa(res, mx: str, leaf: bytes | None, chain: list[bytes]):
+    a = dns_lookup(f"_25._tcp.{mx}", "TLSA")
+    if not a.records:
+        return False
+    if leaf is None:
+        res.add(f"email.dane.{mx}", INFO, f"TLSA published for {mx} but no certificate to compare (STARTTLS not reached)")
+        return True
+    certs = [x509.load_der_x509_certificate(d) for d in (chain or [leaf])]
+    matched, pkix = False, False
+    for r in a.records:
+        if r.usage in (0, 1):
+            pkix = True
+        pool = certs[:1] if r.usage in (1, 3) else certs[1:] if len(certs) > 1 else certs
+        for c in pool:
+            data = c.public_bytes(serialization.Encoding.DER) if r.selector == 0 else \
+                c.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            digest = {0: data, 1: hashlib.sha256(data).digest(), 2: hashlib.sha512(data).digest()}.get(r.mtype)
+            if digest == r.cert:
+                matched = True
+    if pkix:
+        res.add(f"email.dane.{mx}.usage", WARN, f"TLSA for {mx} uses PKIX usage 0/1 (RFC 7672: SHOULD NOT for SMTP)",
+                "Use DANE-EE(3) or DANE-TA(2) records.")
+    if matched:
+        res.add(f"email.dane.{mx}", PASS, f"TLSA for {mx} matches the presented certificate "
+                "(the record's DNSSEC status is not verified here)")
+    else:
+        res.add(f"email.dane.{mx}", FAIL, f"TLSA for {mx} matches no presented certificate: DANE-enforcing senders "
+                "defer mail", "Publish TLSA for the current key before rolling it (3 1 1 recommended).")
+    return True
+
+
+def check_mx_tls(res, domain: str, mx: list[str], verify_cafile=None):
+    reached = timeouts = 0
+    for host in mx[:5]:
+        hosted = next((v for k, v in HOSTED_MX.items() if host == k or host.endswith("." + k)), None)
+        note = f" (hosted by {hosted}: reflects the provider's configuration)" if hosted else ""
+        cert_error = None
+        try:
+            info = _smtp_tls(host, ssl.create_default_context(cafile=verify_cafile))
+        except ssl.SSLCertVerificationError as e:
+            cert_error = e.verify_message or str(e)
+            try:
+                info = _smtp_tls(host, _legacy_ctx())
+            except (OSError, ssl.SSLError, smtplib.SMTPException) as e2:
+                res.add(f"email.smtp.{host}", INCONCLUSIVE, f"{host}: STARTTLS failed after a certificate error: {e2}")
+                continue
+        except (socket.timeout, TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPException) as e:
+            if isinstance(e, (socket.timeout, TimeoutError)) or "timed out" in str(e):
+                timeouts += 1
+            res.add(f"email.smtp.{host}", INCONCLUSIVE, f"{host}:{SMTP_PORT} not reachable ({e})")
+            continue
+        reached += 1
+        if info is None:
+            res.add(f"email.smtp.{host}", FAIL, f"{host} does not offer STARTTLS: mail arrives in cleartext{note}",
+                    "Enable STARTTLS on the mail server.")
+            analyze_tlsa(res, host, None, [])
+            continue
+        version, cipher, leaf, chain = info
+        if version in ("TLSv1", "TLSv1.1", "SSLv3"):
+            res.add(f"email.smtp.{host}", FAIL, f"{host} negotiates {version} ({cipher[0]}){note}",
+                    "Allow only TLS 1.2 and 1.3.")
+        else:
+            res.add(f"email.smtp.{host}", PASS, f"{host} STARTTLS {version} {cipher[0]}{note}")
+        if cert_error:
+            res.add(f"email.smtp.{host}.cert", WARN, f"{host} certificate does not verify ({cert_error}): fatal for "
+                    "senders under MTA-STS enforce or DANE-TA", "Use a publicly trusted certificate matching the MX name.")
+        analyze_tlsa(res, host, leaf, chain)
+    if not reached and timeouts:
+        res.add("email.smtp", INCONCLUSIVE, f"No MX answered on port {SMTP_PORT}: outbound port 25 is often blocked "
+                "by ISPs and clouds", "Re-run from a host with outbound port 25, or use --no-smtp.")
+
+
+def analyze_bimi(res, domain: str):
+    recs, st = txt_records(f"default._bimi.{domain}")
+    recs = [r for r in recs if re.match(r"v=BIMI1\s*(;|$)", r, re.I)]
+    if not recs:
+        return  # BIMI is optional branding; absence is not reported
+    t = _tags(recs[0])
+    logo, ev = t.get("l", ""), t.get("a", "")
+    bad = [f"{k}={v}" for k, v in (("l", logo), ("a", ev)) if v and not v.lower().startswith("https://")]
+    if bad:
+        res.add("email.bimi", WARN, f"BIMI URIs must use https: {', '.join(bad)}", "Serve the logo and VMC over HTTPS.")
+        return
+    if not ev:
+        res.add("email.bimi", INFO, f"BIMI logo {logo or '(none)'} without a Verified Mark Certificate (a=): most "
+                "mailbox providers will not show it")
+        return
+    u = urllib.parse.urlsplit(ev)
+    h = (u.hostname or "").lower()
+    if not (h == domain or h.endswith("." + domain)):
+        res.add("email.bimi", INFO, f"BIMI VMC at {ev} is on another host; not fetched (only the domain is contacted)")
+        return
+    try:
+        status, _, body = _http(h, u.port or 443, u.path + (f"?{u.query}" if u.query else ""), insecure=False)
+        certs = x509.load_pem_x509_certificates(body) if status == 200 else []
+    except ssl.SSLCertVerificationError as e:
+        res.add("email.bimi", WARN, f"BIMI VMC host {h} has an invalid certificate ({e.verify_message})")
+        return
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+        res.add("email.bimi", WARN, f"BIMI VMC at {ev} could not be read as PEM certificates ({e})",
+                "Serve the VMC chain as PEM at the a= URL.")
+        return
+    if not certs:
+        res.add("email.bimi", WARN, f"BIMI VMC at {ev} returned no certificate (HTTP {status})")
+        return
+    leaf, now = certs[0], dt.datetime.now(dt.timezone.utc)
+    if leaf.not_valid_after_utc < now:
+        res.add("email.bimi", FAIL, f"BIMI VMC expired {leaf.not_valid_after_utc:%Y-%m-%d}: the logo is not shown",
+                "Renew the Verified Mark Certificate.")
+    else:
+        res.add("email.bimi", PASS, f"BIMI VMC for {leaf.subject.rfc4514_string()[:80]} valid until "
+                f"{leaf.not_valid_after_utc:%Y-%m-%d} ({len(certs)} certificate(s) served)")
+
+
+def audit_email(domain: str, profile=None, dkim_selectors=(), dkim_guess=True, smtp=True) -> TargetResult:
+    domain = domain.strip().rstrip(".").lower()
+    res = TargetResult("email", domain)
+    if dns is None:
+        res.add("email.lookup", SKIP, "dnspython not installed; email checks skipped", "pip install dnspython")
+        return res
+    mx, st = mx_hosts(domain)
+    if st == "error":
+        res.add("email.lookup", INCONCLUSIVE, f"MX lookup for {domain} failed", "Check the resolver / network.")
+        return res
+    if st == "nxdomain":
+        res.add("email.lookup", FAIL, f"{domain} does not exist (NXDOMAIN)")
+        return res
+    if mx == [""] or mx == ["."]:
+        res.add("email.mx", INFO, f"{domain} publishes a null MX (accepts no mail); only SPF/DMARC apply")
+        mx = []
+    elif not mx:
+        res.add("email.mx", INFO, f"{domain} has no MX record (mail goes to its A/AAAA, if any)")
+    else:
+        res.add("email.mx", INFO, f"MX: {', '.join(mx)}")
+    analyze_spf_dmarc(res, domain)
+    spf, _ = spf_record(domain)
+    if not mx and st == "ok" and [r.lower().split() for r in spf] == [["v=spf1", "-all"]]:
+        res.add("email.dkim", INFO, "Null MX and SPF -all: the domain declares it sends and receives no mail; "
+                "DKIM not checked")
+    else:
+        analyze_dkim(res, domain, list(dkim_selectors), dkim_guess)
+    if mx:
+        analyze_mta_sts(res, domain, mx)
+        analyze_tlsrpt(res, domain)
+        analyze_bimi(res, domain)
+        if smtp:
+            check_mx_tls(res, domain, mx)
+        else:
+            res.add("email.smtp", SKIP, "MX STARTTLS checks skipped (--no-smtp); DANE not compared")
+    return res
+
+
+# --------------------------------------------------------------------------
 # X3 CBOM export (CycloneDX 1.6 cryptographic-asset components)
 # --------------------------------------------------------------------------
 # name: (primitive, mode, parameterSetIdentifier, classicalSecurityLevel, nistQuantumSecurityLevel, cryptoFunctions)
@@ -3608,8 +4161,9 @@ def parse_targets(path):
             if not line:
                 continue
             parts = line.split(None, 1)
-            if len(parts) != 2 or parts[0] not in ("site", "apk", "ipa", "dns"):
-                raise ValueError(f"{path}:{n}: expected 'site host[:port]' | 'apk path' | 'ipa path' | 'dns domain'")
+            if len(parts) != 2 or parts[0] not in ("site", "apk", "ipa", "dns", "email"):
+                raise ValueError(f"{path}:{n}: expected 'site host[:port]' | 'apk path' | 'ipa path' | 'dns domain'"
+                                 " | 'email domain'")
             out.append((parts[0], parts[1]))
     return out
 
@@ -3627,6 +4181,14 @@ def main(argv=None):
     ap.add_argument("--ipa", action="append", default=[])
     ap.add_argument("--dns", action="append", default=[], metavar="DOMAIN",
                     help="DNS checks: DNSSEC, CAA, HTTPS record/ECH (needs dnspython)")
+    ap.add_argument("--email", action="append", default=[], metavar="DOMAIN",
+                    help="email checks: SPF/DMARC, DKIM, MTA-STS, TLS-RPT, MX STARTTLS, DANE (needs dnspython)")
+    ap.add_argument("--dkim-selector", action="append", default=[], metavar="SEL",
+                    help="DKIM selector to check (the s= of a DKIM-Signature); tried before common names")
+    ap.add_argument("--no-dkim-guess", action="store_true", help="do not try common DKIM selector names")
+    ap.add_argument("--no-smtp", action="store_true", help="skip the MX STARTTLS connections (port 25)")
+    ap.add_argument("--hsts-preload-api", action="store_true",
+                    help="look up each site on hstspreload.org (sends the hostname to that third party)")
     ap.add_argument("--targets", help="file with lines: site host[:port] | apk path | ipa path")
     ap.add_argument("--cafile", help="CA bundle for internal CA")
     ap.add_argument("--insecure", action="store_true", help="treat cert verification failure as INFO (dev self-signed)")
@@ -3645,7 +4207,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     targets = [("site", s) for s in a.site] + [("apk", p) for p in a.apk] + [("ipa", p) for p in a.ipa]
-    targets += [("dns", d) for d in a.dns]
+    targets += [("dns", d) for d in a.dns] + [("email", d) for d in a.email]
     if a.targets:
         targets += parse_targets(a.targets)
     if not targets:
@@ -3659,11 +4221,13 @@ def main(argv=None):
     results = []
     for kind, t in targets:
         if kind == "site":
-            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile))
+            results.append(audit_site(t, a.cafile, a.insecure, a.openssl, a.http_port, profile, a.hsts_preload_api))
         elif kind == "apk":
             results.append(audit_apk(t, profile))
         elif kind == "dns":
             results.append(audit_dns(t, profile))
+        elif kind == "email":
+            results.append(audit_email(t, profile, a.dkim_selector, not a.no_dkim_guess, not a.no_smtp))
         else:
             results.append(audit_ipa(t))
 
