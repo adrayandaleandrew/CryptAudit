@@ -373,7 +373,11 @@ def strong_server(tmp_path_factory):
             self.send_header("Location", f"https://{HOST}:{port}/")
             self.end_headers()
 
-    srv = http.server.ThreadingHTTPServer((HOST, port), H)
+    class Quiet(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            pass  # raw probes close connections mid-handshake on purpose
+
+    srv = Quiet((HOST, port), H)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")
@@ -2894,7 +2898,7 @@ def tls_server(ctx):
 def server_ctx(tmp_path):
     stops = []
 
-    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None):
+    def make(key=None, groups=None, dh=None, ciphers=None, max_version=None, min_version=None):
         key = key or ec.generate_private_key(ec.SECP256R1())
         crt, k = _write_pair(tmp_path, f"k{len(stops)}", key, make_cert(key, -1, 30))
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -2912,6 +2916,8 @@ def server_ctx(tmp_path):
             ctx.load_dh_params(str(pem))
         if max_version:
             ctx.maximum_version = max_version
+        if min_version:
+            ctx.minimum_version = min_version
         port, stop = tls_server(ctx)
         stops.append(stop)
         return port
@@ -3008,3 +3014,146 @@ def test_probable_prime_and_shape():
     assert ca._is_probable_prime(2**127 - 1) and not ca._is_probable_prime(2**127 + 1)
     assert not ca._is_probable_prime(561)  # Carmichael number
     assert ca._well_known_shape((1 << 1024) - 1) and not ca._well_known_shape((1 << 1023) + 1)
+
+
+# ---------------- T17: TLS 1.3 suites, fallback SCSV, preference, GREASE ----------------
+def test_tls13_suites_local(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, HOST, strong_server.port)
+    assert r.facts["tls13_suites"] == ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                                       "TLS_CHACHA20_POLY1305_SHA256"]
+    assert statuses(r) == {"tls13.suites": ca.INFO}
+
+
+def test_tls13_ccm8_and_skip(monkeypatch):
+    def fake(h, p, hello):
+        code = struct.unpack_from("!H", hello, 9 + 2 + 32 + 1 + 32 + 2)[0]  # the single suite offered
+        return ca.RawHello(outcome="hello", cipher=code, hrr=True, version=0x0304)
+    monkeypatch.setattr(ca, "raw_tls", fake)
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, "h", 443)
+    assert statuses(r) == {"tls13.suites": ca.INFO, "tls13.ccm8": ca.WARN}
+    monkeypatch.setattr(ca, "raw_tls", lambda h, p, hello: ca.RawHello(outcome="alert", alert=70))
+    r = ca.TargetResult("site", "x")
+    ca.check_tls13_suites(r, "h", 443)
+    assert statuses(r) == {"tls13.suites": ca.SKIP} and "tls13_suites" not in r.facts
+
+
+def test_fallback_scsv(strong_server, server_ctx, canned):
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, strong_server.port, ["TLSv1.2", "TLSv1.3"])  # TLS 1.1 off: refused anyway
+    assert statuses(r) == {"tls.fallback_scsv": ca.PASS} and "protocol_version" in r.findings[0].detail
+    # A server that still allows TLS 1.1 refuses the downgraded hello only because of the SCSV.
+    port = server_ctx(ciphers="ALL:@SECLEVEL=0", min_version=ssl.TLSVersion.TLSv1_1)
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, port, ["TLSv1.1", "TLSv1.2", "TLSv1.3"])
+    assert statuses(r) == {"tls.fallback_scsv": ca.PASS} and "honoured" in r.findings[0].detail
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, canned(server_hello(version=0x0302) + HELLO_DONE), ["TLSv1.2"])
+    assert statuses(r) == {"tls.fallback_scsv": ca.INFO}
+    r = ca.TargetResult("site", "x")
+    ca.check_fallback_scsv(r, HOST, 1, ["TLSv1.1"])          # nothing above 1.1: not applicable
+    assert r.findings == []
+
+
+def test_server_preference_enforced(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_server_preference(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.server_preference": ca.PASS} and r.facts["server_preference"] is True
+
+
+@pytest.mark.parametrize("ciphers,expected", [("ECDHE+AESGCM", ca.INFO), ("ECDHE+AESGCM:ECDHE+AES+SHA", ca.WARN)])
+def test_server_preference_client_order(server_ctx, monkeypatch, ciphers, expected):
+    orig = ssl.SSLContext.load_cert_chain
+
+    def no_pref(self, *a, **k):  # Python servers default to server preference; turn it off
+        self.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE
+        return orig(self, *a, **k)
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", no_pref)
+    port = server_ctx(ciphers=ciphers, max_version=ssl.TLSVersion.TLSv1_2)
+    r = ca.TargetResult("site", "x")
+    ca.check_server_preference(r, HOST, port)
+    assert statuses(r) == {"tls.server_preference": expected} and r.facts["server_preference"] is False
+
+
+def test_grease(strong_server, canned):
+    r = ca.TargetResult("site", "x")
+    ca.check_grease(r, HOST, strong_server.port)
+    assert statuses(r) == {"tls.grease": ca.PASS}
+    port = canned(lambda req: alert(47) if b"\x0a\x0a" in req else server_hello() + HELLO_DONE)
+    r = ca.TargetResult("site", "x")
+    ca.check_grease(r, HOST, port)
+    assert statuses(r) == {"tls.grease": ca.WARN}
+
+
+# ---------------- T14: resumption ----------------
+def test_resumption_local(strong_server):
+    r = ca.TargetResult("site", "x")
+    ca.check_resumption(r, HOST, strong_server.port, ["TLSv1.2", "TLSv1.3"])
+    s = statuses(r)
+    assert s["tls.resumption.TLSv1.2"] == ca.INFO and s["tls.resumption.TLSv1.3"] == ca.INFO
+    assert all("resumption works" in f.detail for f in r.findings if f.check.startswith("tls.resumption"))
+    assert s.get("tls.ticket_lifetime.TLSv1.3") == ca.PASS
+
+
+@pytest.mark.parametrize("hint,expected", [(7200, ca.PASS), (172800, ca.WARN)])
+def test_ticket_lifetime(hint, expected):
+    r = ca.TargetResult("site", "x")
+    ca.analyze_resumption(r, "TLSv1.2", SimpleNamespace(has_ticket=True, ticket_lifetime_hint=hint), True)
+    assert statuses(r) == {"tls.resumption.TLSv1.2": ca.INFO, "tls.ticket_lifetime.TLSv1.2": expected}
+    r = ca.TargetResult("site", "x")
+    ca.analyze_resumption(r, "TLSv1.2", SimpleNamespace(has_ticket=False, ticket_lifetime_hint=0), False)
+    assert statuses(r) == {"tls.resumption.TLSv1.2": ca.INFO} and "not resumed" in r.findings[0].detail
+
+
+# ---------------- T21: profile compliance ----------------
+MOZ_OK = {"tls_versions": ["TLSv1.2", "TLSv1.3"], "tls12_ciphers": ["ECDHE-ECDSA-AES128-GCM-SHA256"],
+          "tls13_suites": ["TLS_AES_128_GCM_SHA256"], "groups": ["x25519", "secp256r1", "X25519MLKEM768"],
+          "cert_alg": "ecdsa", "cert_curve": "secp256r1", "cert_bits": 256, "cert_sigalg": "ecdsa-with-SHA256",
+          "cert_lifetime_days": 90, "dhe_bits": 0, "hsts_age": 63072000}
+
+
+def compliance(facts, profile="mozilla-intermediate"):
+    r = ca.TargetResult("site", "x")
+    r.facts.update(facts)
+    ca.check_compliance(r, ca.load_profile(profile))
+    return r
+
+
+def test_compliance_pass_and_not_evaluated():
+    r = compliance(MOZ_OK)
+    assert statuses(r) == {"profile.compliance": ca.PASS}
+    assert "Not evaluated: OCSP stapling" in r.findings[0].detail
+
+
+def test_compliance_deviations():
+    bad = {**MOZ_OK, "tls_versions": ["TLSv1.1", "TLSv1.2"], "groups": ["x25519", "secp521r1"],
+           "dhe_bits": 1024, "hsts_age": 0}
+    d = compliance(bad).findings[0]
+    assert d.status == ca.WARN and "on 4 of" in d.detail
+    for part in ("protocols (TLSv1.1)", "key exchange groups (secp521r1)", "DHE parameters (DHE 1024 bits)",
+                 "HSTS max-age (0s"):
+        assert part in d.detail
+
+
+def test_compliance_modern_rejects_rsa_and_tls12():
+    d = compliance({**MOZ_OK, "cert_alg": "rsa", "cert_bits": 2048, "cert_sigalg": "sha256WithRSAEncryption"},
+                   "mozilla-modern").findings[0]
+    assert d.status == ca.WARN and "protocols (TLSv1.2)" in d.detail and "certificate type (rsa)" in d.detail
+
+
+def test_compliance_only_for_mozilla_profiles():
+    assert compliance(MOZ_OK, "baseline").findings == [] and compliance(MOZ_OK, "nist").findings == []
+
+
+def test_compliance_missing_facts_not_evaluated():
+    d = compliance({"tls_versions": ["TLSv1.3"]}).findings[0]
+    assert d.status == ca.PASS and "Meets all 1 evaluated" in d.detail and "TLS 1.2 ciphers" in d.detail
+
+
+def test_cert_facts_recorded():
+    r = ca.TargetResult("site", "x")
+    ca.analyze_cert(r, make_cert(ec.generate_private_key(ec.SECP256R1()), -1, 30), now=NOW)
+    f = r.facts
+    assert f["cert_alg"] == "ecdsa" and f["cert_curve"] == "secp256r1" and f["cert_sigalg"] == "ecdsa-with-SHA256"
+    assert f["cert_lifetime_days"] == 31 and len(f["cert_sha256"]) == 64
