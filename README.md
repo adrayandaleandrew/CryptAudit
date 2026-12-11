@@ -29,6 +29,10 @@ python crypto_audit.py --site staging.example.com:8443 --site "[::1]:8443"
 python crypto_audit.py --apk app-release.apk
 python crypto_audit.py --ipa MyApp.ipa
 
+# Session tokens you collected (one per line) and a reset email from your own account
+python crypto_audit.py --session-tokens tokens.txt --token-user me@example.com
+CRYPTO_AUDIT_PASSWORD='current password' python crypto_audit.py --reset-email reset.eml
+
 # Many targets from a file, with reports
 python crypto_audit.py --targets targets.txt --json report.json --html report.html
 ```
@@ -50,6 +54,9 @@ ipa  builds/MyApp.ipa
 | `--dns DOMAIN` | DNS checks for a domain (repeatable; needs dnspython): DNSSEC, CAA, HTTPS record and ECH. Read-only queries through the system resolver. Also `dns domain` lines in `--targets`. |
 | `--email DOMAIN` | Email security checks for a domain (repeatable; needs dnspython). Connects to the domain's own MX hosts on port 25 for EHLO/STARTTLS/QUIT only (never MAIL FROM); `--no-smtp` skips that. `--dkim-selector SEL` adds selectors (tried first); `--no-dkim-guess` turns off the capped list of common selector names (≤ 10 queries/s). Also `email domain` lines in `--targets`. |
 | `--hsts-preload-api` | Also look up each site on hstspreload.org's status API. Off by default because it sends the hostname to that third party; the API is undocumented. |
+| `--no-exposure-probe` | Skip the requests for well-known secret-bearing paths (`/.env`, `/.git/config` and about 10 others). They are on by default for `--site`. |
+| `--session-tokens FILE` | Analyse session tokens you collected from your own logins: one per line, about 20 from separate logins. `--token-user VALUE` (repeatable) gives your username, email or ID, so tokens derived from it are detected. |
+| `--reset-email FILE.eml` | Analyse a password-reset email from your own account. Set the environment variable `CRYPTO_AUDIT_PASSWORD` to your current password to check whether the email contains it; the value is never printed. |
 | `--apk PATH` / `--ipa PATH` | Audit an Android / iOS app package (repeatable). `--apk` also takes `.aab` bundles and split-APK sets (`.apks`, `.xapk`, zipped splits). |
 | `--targets FILE` | Read targets from a file (format above). |
 | `--cafile FILE` | CA bundle for an internal CA. |
@@ -126,6 +133,23 @@ With a non-default profile or `--as-of`, each site result starts with an INFO li
   - **Cache-Control:** a response setting a session cookie that is marked cacheable WARN; one merely lacking `no-store` INFO.
   - **Hash disclosure:** bcrypt/Argon2 hashes WARN; hex digests next to a password name INFO; unencrypted ASP.NET ViewState INFO.
   - **Password fields** (NIST SP 800-63B): `maxlength` below 64 WARN; `autocomplete=off` or blocked paste INFO.
+
+- **Exposed files** (on by default; `--no-exposure-probe` skips them): about 12 GETs for paths such as `/.env`, `/.git/HEAD`, `/.git/config`, `/.htpasswd`, `/.npmrc`, `/.aws/credentials`, config backups, `/server-status` and `/phpinfo.php`. A path is reported only when its content matches the file type (for example `.git/HEAD` starting with `ref: refs/`), so single-page apps that answer every URL are not flagged. Credentials and repositories are FAIL; listings and status pages WARN. Content is never printed or downloaded further.
+
+### Session tokens (`--session-tokens`)
+
+- Entropy upper bound from the alphabet and the positions that vary: below 64 bits FAIL, below 128 bits WARN.
+- Duplicate tokens and sequential numbers FAIL; a current Unix timestamp at the same place in every token WARN.
+- A repeated 16-byte block inside a token (ECB encryption) FAIL.
+- A hash (MD5, SHA-1, SHA-256) of your `--token-user` value inside a token FAIL; the value itself readable WARN; tokens decoding to JSON or an email address WARN.
+- JWTs go through the JWT checks.
+- With no finding the result says "no obvious weakness", never "random": these heuristics cannot prove randomness. Session rotation at login is not checked.
+
+### Reset email (`--reset-email`)
+
+- Your current password (from `CRYPTO_AUDIT_PASSWORD`) in the email is FAIL: the site can recover your password, so it is not stored as a hash.
+- A password sent in clear text ("your new password is ...") WARN; a reset link over plain http FAIL.
+- The reset token from the link goes through the session-token heuristics, using the recipient address as the user value.
 
 ### DNS (`--dns`)
 

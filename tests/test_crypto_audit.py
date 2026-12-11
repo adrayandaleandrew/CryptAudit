@@ -5,6 +5,7 @@ import io
 import ipaddress
 import base64
 import hashlib
+import secrets
 import string
 import json
 import os
@@ -4040,3 +4041,140 @@ def test_script_cap_and_third_party_not_fetched(monkeypatch):
     body = "".join(f'<script src="/s{i}.js"></script>' for i in range(30)) + '<script src="https://evil.example/e.js"></script>'
     page_assets(monkeypatch, body)
     assert len(asked) == ca.MAX_SCRIPTS and not any("evil" in u for u in asked)
+
+
+# ---------------- H9 exposure probe ----------------
+@pytest.mark.parametrize("path,body,expected", [
+    ("/.env", "APP_KEY=x\nDB_HOST=db\nDB_PASSWORD=y\n", ca.FAIL),
+    ("/.git/HEAD", "ref: refs/heads/main\n", ca.FAIL),
+    ("/.git/config", "[core]\n\trepositoryformatversion = 0\n", ca.FAIL),
+    ("/.DS_Store", b"\x00\x00\x00\x01Bud1\x00\x00", ca.WARN),
+    ("/.htpasswd", "admin:$apr1$abc$def\n", ca.FAIL),
+    ("/server-status", "<h1>Apache Server Status for h</h1>", ca.WARN),
+])
+def test_exposure_detects_real_files(monkeypatch, path, body, expected):
+    _fake_http(monkeypatch, https=(200, ""), paths={path: (200, "", body)})
+    r = ca.TargetResult("site", "x")
+    ca.check_exposure(r, "h", 443, None)
+    assert statuses(r) == {f"exposure{path}": expected}
+    assert "DB_PASSWORD=y" not in r.findings[0].detail
+
+
+def test_exposure_ignores_spa_catch_all(monkeypatch):
+    spa = (200, "Content-Type: text/html\n", "<!doctype html><html><body><div id=app></div></body></html>")
+    _fake_http(monkeypatch, https=(200, ""), paths={p: spa for p, *_ in ca.EXPOSURE_PATHS})
+    r = ca.TargetResult("site", "x")
+    ca.check_exposure(r, "h", 443, None)
+    assert statuses(r) == {"exposure": ca.PASS}
+
+
+def test_exposure_probe_default_on_and_opt_out(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ca, "audit_site", lambda *a: calls.append(a) or ca.TargetResult("site", "x"))
+    ca.main(["--site", "example.test", "--no-color"])
+    ca.main(["--site", "example.test", "--no-color", "--no-exposure-probe"])
+    assert [c[-2] for c in calls] == [True, False]
+
+
+# ---------------- H5 session tokens ----------------
+def rand_tokens(n=20, nbytes=32):
+    return [secrets.token_hex(nbytes) for _ in range(n)]
+
+
+def tok_result(tokens, users=()):
+    r = ca.TargetResult("tokens", "x")
+    ca.analyze_tokens(r, tokens, list(users), NOW)
+    return r
+
+
+def test_tokens_random_pass_wording():
+    r = tok_result(rand_tokens())
+    assert statuses(r) == {"token": ca.PASS}
+    assert "No obvious weakness" in r.findings[0].detail and "not prove" in r.findings[0].detail
+
+
+def test_tokens_short_and_fixed_positions():
+    assert statuses(tok_result(rand_tokens(nbytes=6)))["token.length"] == ca.FAIL          # 48 bits
+    assert statuses(tok_result(rand_tokens(nbytes=12)))["token.length"] == ca.WARN         # 96 bits
+    prefixed = ["0" * 40 + secrets.token_hex(6) for _ in range(20)]                         # 40 fixed chars
+    r = tok_result(prefixed)
+    assert statuses(r)["token.length"] == ca.FAIL and "40 fixed positions" in r.findings[0].detail
+
+
+def test_tokens_sequential_duplicate():
+    base = secrets.randbelow(10 ** 12) + 10 ** 15
+    s = statuses(tok_result([str(base + 7 * i) for i in range(10)]))
+    assert s["token.sequential"] == ca.FAIL
+    t = secrets.token_hex(32)
+    assert statuses(tok_result([t, t, secrets.token_hex(32)]))["token.duplicate"] == ca.FAIL
+
+
+def test_tokens_timestamp_ecb_user_derived_readable():
+    ts = int(NOW.timestamp())
+    s = statuses(tok_result([secrets.token_hex(16) + str(ts + i) for i in range(5)]))
+    assert s["token.timestamp"] == ca.WARN
+    block = secrets.token_bytes(16)
+    ecb = [(block + block + secrets.token_bytes(16)).hex() for _ in range(3)]
+    assert statuses(tok_result(ecb))["token.ecb"] == ca.FAIL
+    user = "auditor@example.test"
+    derived = [hashlib.md5(user.encode()).hexdigest() + secrets.token_hex(16) for _ in range(3)]
+    assert statuses(tok_result(derived, [user]))["token.user_derived"] == ca.FAIL
+    readable = [base64.urlsafe_b64encode(json.dumps({"u": user, "n": secrets.token_hex(8)}).encode()).decode()
+                for _ in range(3)]
+    s = statuses(tok_result(readable, [user]))
+    assert s["token.readable"] == ca.WARN and s["token.user_derived"] == ca.WARN
+
+
+def test_tokens_jwt_routed_and_cli(tmp_path):
+    r = tok_result([jwt({"alg": "none"}, GOOD_CLAIMS, sig="")])
+    assert statuses(r)["token.jwt"] == ca.INFO and statuses(r)["jwt.alg_none"] == ca.FAIL
+    f = tmp_path / "tokens.txt"
+    f.write_text("# collected\n" + "\n".join(rand_tokens()))
+    res = ca.audit_tokens(str(f), [])
+    assert statuses(res) == {"token": ca.PASS} and res.kind == "tokens"
+    assert ca.main(["--session-tokens", str(f), "--no-color"]) == 0
+
+
+# ---------------- H16 reset email ----------------
+def reset_msg(body, html_body=None, to="auditor@example.test"):
+    from email.message import EmailMessage
+    m = EmailMessage()
+    m["To"], m["From"], m["Subject"] = to, "noreply@example.test", "Reset your password"
+    m.set_content(body)
+    if html_body:
+        m.add_alternative(html_body, subtype="html")
+    return m
+
+
+def reset_result(msg, password=None):
+    r = ca.TargetResult("reset", "x")
+    ca.analyze_reset_email(r, msg, password, NOW)
+    return r
+
+
+def test_reset_password_in_email():
+    pw = secrets.token_urlsafe(12)
+    tok = secrets.token_urlsafe(32)
+    link = f"https://example.test/reset?token={tok}"
+    assert statuses(reset_result(reset_msg(f"Click {link}"), pw)) == {"reset.password_in_email": ca.PASS,
+                                                                       "reset.token": ca.PASS}
+    r = reset_result(reset_msg("Hi", f"<p>Reminder: your current login is <b>{pw}</b></p>"), pw)
+    assert statuses(r)["reset.password_in_email"] == ca.FAIL and pw not in " ".join(f.detail for f in r.findings)
+
+
+def test_reset_password_sent_http_link_weak_token():
+    pw = secrets.token_urlsafe(9)
+    r = reset_result(reset_msg(f"Your new password is: {pw}\nLogin at http://example.test/reset?code=123456"))
+    s = statuses(r)
+    assert s["reset.password_sent"] == ca.WARN and s["reset.http_link"] == ca.FAIL
+    assert s["reset.token.length"] == ca.FAIL and pw not in " ".join(f.detail for f in r.findings)
+    assert statuses(reset_result(reset_msg("Nothing to click"))) == {"reset.link": ca.INFO}
+
+
+def test_reset_email_cli(tmp_path, monkeypatch):
+    pw = secrets.token_urlsafe(12)
+    f = tmp_path / "reset.eml"
+    f.write_bytes(bytes(reset_msg(f"Your password: {pw}")))
+    monkeypatch.setenv("CRYPTO_AUDIT_PASSWORD", pw)
+    res = ca.audit_reset_email(str(f))
+    assert statuses(res)["reset.password_in_email"] == ca.FAIL and res.kind == "reset"
